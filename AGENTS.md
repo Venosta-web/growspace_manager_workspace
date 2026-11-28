@@ -668,6 +668,67 @@ Editing `e2e/entity_coverage.py` and regenerating is one action; the check now
 treats it that way. The card checkout it will judge is named in the header even
 on a `backend` run, since it is not otherwise a tree that target reports on.
 
+### Bringing the main checkouts up to date
+
+`check` warns that a main checkout is behind; `./scripts/sync-main` is what
+fixes it. The main checkouts are shared environment rather than anyone's work —
+they lend the card's `node_modules` and, to branches whose hooks still run
+`../../.venv`, the backend and TC venv; they are what `check` validates by
+default; and they are what :8123 serves — so a pull silently changes the
+dependency tree every borrowing worktree runs on, and nobody pulls them. That is
+how the backend main checkout came to sit 40 commits behind `origin/prerelease`
+and the card's 49 behind `origin/dev`, failing the E2E coverage guard with a
+venv that no longer matched its pins.
+
+```bash
+./scripts/sync-main                  # backend, tc, card and vision
+./scripts/sync-main backend card     # only these
+./scripts/sync-main --dry-run        # fetch, and say what would move
+./scripts/sync-main --restart        # also restart :8123 when it serves moved code
+```
+
+For each main checkout it **refuses**, naming the checkout, when there are
+tracked changes, when it is not on its integration branch, or when it carries
+commits that branch does not. The branch is `growspace-repos --base`'s default;
+`GROWSPACE_<REPO>_BASE_BRANCH` is ignored here, because it says where a
+*worktree* starts and one left set for that work must not move the shared
+checkout. Beyond the fetch every refusal needs, nothing in the run touches a
+refused checkout. Untracked files do not hold one back; git itself refuses a
+fast-forward that would overwrite one. A card refused only because `dist/`
+differs — a build over a release commit's tracked bundle — is told so, with
+`git checkout -- dist` as the way out. Otherwise it **fast-forwards** — never
+merges — and then asks the dependency question `check` asks of that checkout,
+answering it from the checkout's **own** pins: a venv `uv pip install
+--dry-run` says no longer realizes `requirements.txt` is refreshed in place,
+two-phase under Home Assistant's constraints, and a card whose `npm ci
+--dry-run` plans any change — asked of `card-node-modules` itself — gets `npm
+ci`. With no `uv` anywhere it skips the venv and its borrowers and says so, as
+`check` skips its guard. In place, because worktrees resolve
+the main venv by path; and from the main checkout's pins only, the rule
+`backend-venv` enforces from the other side.
+
+It then **lists every worktree whose borrowed environment no longer holds**, each
+with its fix — `rm node_modules && npm ci` for a card link, `./scripts/feature
+env <name>` or the Codex set's `setup` for a venv, with the rebase a fixed-path
+hook branch needs first — and touches none of them. It asks the same question
+before the move as after it, so the list says which worktrees this sync
+invalidated and which were broken already. A card worktree it invalidates
+refuses to test rather than passing, because `check` compares lockfiles; so
+does a backend or TC worktree whose `.venv` links to the main one, because
+`check` asks uv. A fixed-path hook branch with a venv of its own tests green and
+only commits through the main venv, which is why it is listed. While the card's `npm ci`
+runs, linked card worktrees have no dependencies at all.
+
+Last, the runtime. A backend or TC move that changed `custom_components/`, in a
+checkout a **running** container mounts as `main`, needs `./scripts/ha dev
+restart` — `reload` does not re-import Python — which `sync-main` prints and
+performs only with `--restart`, through the main hub checkout's `scripts/ha` so
+it works from a worktree too. A stopped container is named and left alone,
+since restarting it would start it. A moved card names
+`npm run build` first, because :8123 serves `dist/` and a pull does not rebuild
+it; a moved Vision checkout names `./scripts/vision build` for the same reason.
+A mount that is an override is unaffected and said to be.
+
 ### What CI gates on a pull request
 
 `./scripts/check` validates the **product repositories**. The hub's own content —
@@ -1008,7 +1069,11 @@ main-hub `./scripts/ha dev restart` to serve a TC worktree against :8123.
 - **Don't work from a stale checkout.** `git fetch` and compare against
   `origin/main` before concluding anything is broken — the product repos move fast.
   `./scripts/check` says so in its header when a checkout it resolved is behind,
-  but only as far as your last fetch knows.
+  but only as far as your last fetch knows. For the main checkouts,
+  `./scripts/sync-main` is the fix: it refuses a dirty or off-branch one,
+  fast-forwards the rest, brings their own environments back in line, and lists
+  the worktrees the move invalidated without touching them — see
+  [Bringing the main checkouts up to date](#bringing-the-main-checkouts-up-to-date).
 - **Don't start a second thing on :8123.** `./scripts/ha dev up` refuses rather
   than silently losing the race.
 - **Don't drive the runtime from a hub worktree.** `docker-compose.yml` resolves
