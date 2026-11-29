@@ -265,8 +265,8 @@ venv_remedy() { # kind, checkout
     # Never advise rebuilding it from anything else.
     printf '%s\n' \
       "this is the main $kind checkout; its venv must realize its own requirements.txt" \
-      "update the checkout (git -C $checkout pull) or rebuild the venv from its own pins —" \
-      "see the $kind repo's AGENTS.md"
+      "bring the checkout and its venv up to date together: ./scripts/sync-main $kind" \
+      "or rebuild the venv from its own pins by hand — see the $kind repo's AGENTS.md"
     return
   fi
   case "$checkout" in

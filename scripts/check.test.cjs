@@ -184,3 +184,24 @@ test("stays quiet about a checkout that is missing or not a git repository", (t)
   assert.match(gone, /\(MISSING\)/);
   assert.doesNotMatch(gone, /behind/);
 });
+
+// A main checkout's venv is rebuilt from its own pins, and the command that does
+// that together with the pull is sync-main — so that is what the refusal names.
+test("a main checkout without a venv is pointed at sync-main", (t) => {
+  const f = fixture(t);
+  const tc = checkout(f, "growspace_manager_tc");
+  const env = { ...process.env, GROWSPACE_TC: tc };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("GROWSPACE_") && key !== "GROWSPACE_TC") delete env[key];
+  }
+
+  const result = spawnSync(path.join(f.hub, "scripts", "check"), ["tc", "fast"], {
+    cwd: f.hub,
+    encoding: "utf8",
+    env,
+  });
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /this is the main tc checkout/);
+  assert.match(result.stderr, /\.\/scripts\/sync-main tc/);
+});
