@@ -174,8 +174,8 @@ the same generator command. A second generation must produce no diff.
 | `environment.energy` | environment | `telemetry_multi` (telemetry_multi) | `sensor.e2e_{slug}_energy{ordinal_suffix}` | `sensor` | one or more (1) | read-only | covered |
 | `irrigation.drain_volume` | irrigation | `stage` (veg, clone, mother, flower, dry, cure) | `sensor.e2e_{slug}_drain_volume` | `sensor` | one or more (1) | read-only | covered |
 | `irrigation.drain_volume` | irrigation | `irrigation_monitored` (irrigation_monitored) | `input_number.e2e_{slug}_drain_volume` | `input_number` | one or more (1) | controllable | covered |
-| `irrigation.flow` | irrigation | `stage` (veg, clone, mother, flower, dry, cure) | `sensor.e2e_{slug}_irrigation_flow` | `sensor` | one or more (1) | read-only | covered |
-| `irrigation.flow` | irrigation | `irrigation_monitored` (irrigation_monitored) | `input_number.e2e_{slug}_irrigation_flow` | `input_number` | one or more (1) | controllable | covered |
+| `irrigation.flow` | irrigation | `stage` (veg, clone, mother, flower, dry, cure) | `sensor.e2e_{slug}_irrigation_flow` | `sensor` | exactly one (1) | read-only | covered |
+| `irrigation.flow` | irrigation | `irrigation_monitored` (irrigation_monitored) | `sensor.e2e_{slug}_irrigation_flow` | `sensor` | exactly one (1) | read-only | covered |
 | `irrigation.tank_level` | irrigation | `stage` (veg, clone, mother, flower, dry, cure) | `sensor.e2e_{slug}_irrigation_tank` | `sensor` | one or more (1) | read-only | covered |
 | `irrigation.tank_level` | irrigation | `vwc` (vwc_veg, vwc_flower) | `input_number.e2e_{slug}_irrigation_tank` | `input_number` | one or more (1) | controllable | covered |
 | `irrigation.tank_level` | irrigation | `irrigation_tanks` (irrigation_tanks) | `input_number.e2e_{slug}_irrigation_tank{ordinal_suffix}` | `input_number` | one or more (2) | controllable | covered |
@@ -225,6 +225,7 @@ the same generator command. A second generation must produce no diff.
 | `simulation.substrate_moisture_input` | internal | `irrigation_monitored` (irrigation_monitored) | `input_number.sim_e2e_{slug}_substrate_moisture` | `input_number` | exactly one (1) | controllable | covered |
 | `simulation.power_input` | internal | `telemetry_multi` (telemetry_multi) | `input_number.sim_e2e_{slug}_power{ordinal_suffix}` | `input_number` | one or more (1) | controllable | covered |
 | `simulation.energy_input` | internal | `telemetry_multi` (telemetry_multi) | `input_number.sim_e2e_{slug}_energy{ordinal_suffix}` | `input_number` | one or more (1) | controllable | covered |
+| `simulation.irrigation_flow_input` | internal | `irrigation_monitored` (irrigation_monitored) | `input_number.sim_e2e_{slug}_irrigation_flow` | `input_number` | exactly one (1) | controllable | covered |
 | `simulation.light_input` | internal | `telemetry_multi` (telemetry_multi) | `input_number.sim_e2e_{slug}_light{ordinal_suffix}` | `input_number` | one or more (2) | controllable | covered |
 | `simulation.manual_telemetry` | internal | `telemetry_multi` (telemetry_multi) | `input_boolean.sim_e2e_{slug}_manual_telemetry` | `input_boolean` | exactly one (1) | controllable | covered |
 | `simulation.manual_telemetry` | internal | `irrigation_monitored` (irrigation_monitored) | `input_boolean.sim_e2e_{slug}_manual_telemetry` | `input_boolean` | exactly one (1) | controllable | covered |
