@@ -141,6 +141,44 @@ test('prepare generates a local token and reset returns the App to fresh state',
   assert.notEqual(secondToken, firstToken);
 });
 
+// The runtime mounts the main hub's vision-dev/ and nothing else, so a hub
+// worktree that read its own would find no options and fail `e2e smoke` with a
+// bare FileNotFoundError — the same rule every other runtime script follows.
+test('a hub worktree reads the Vision state the runtime mounts', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'growspace-vision-hub-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const hub = path.join(root, 'growspace_manager_workspace');
+  const worktree = path.join(hub, '.claude', 'worktrees', 'agent');
+  const git = (cwd, ...args) => {
+    const run = spawnSync('git', args, { cwd, encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr);
+  };
+
+  fs.mkdirSync(path.join(hub, 'scripts'), { recursive: true });
+  for (const script of ['vision', 'growspace-repos']) {
+    fs.copyFileSync(path.join(WORKSPACE, 'scripts', script), path.join(hub, 'scripts', script));
+  }
+  git(hub, 'init', '-q', '-b', 'main');
+  git(hub, '-c', 'user.name=t', '-c', 'user.email=t@t', 'add', 'scripts');
+  git(hub, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'scripts');
+  git(hub, 'worktree', 'add', '-q', worktree);
+  fs.mkdirSync(path.join(hub, 'vision-dev'));
+  fs.writeFileSync(
+    path.join(hub, 'vision-dev', 'options.json'),
+    JSON.stringify({ access_token: 'main-hub-token' }),
+  );
+
+  const env = { ...process.env };
+  delete env.GROWSPACE_VISION_STATE_DIR;
+  const token = spawnSync('bash', [path.join(worktree, 'scripts', 'vision'), 'token'], {
+    cwd: worktree,
+    encoding: 'utf8',
+    env,
+  });
+  assert.equal(token.status, 0, token.stderr);
+  assert.equal(token.stdout.trim(), 'main-hub-token');
+});
+
 test('ha dev commands prepare and control Vision as part of the runtime', (t) => {
   const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'growspace-ha-runtime-'));
   const binDir = path.join(fixtureDir, 'bin');
