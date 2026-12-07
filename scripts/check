@@ -110,8 +110,14 @@ check_card() {
   run "colour literals"  npm run --silent tokens:audit -- --check
   if [ "$LEVEL" = full ]; then
     run "unit tests (coverage)" npm run --silent test:coverage
-    run "contract fixture"      npm run --silent test:contract-fixture
-    run "rollup build"          npm run --silent build
+    # The test reads every fixture from a GSM_*/TC_*_FIXTURE path that nothing
+    # local sets; this fetches them for the latest GSM prerelease and exports
+    # the paths contract-fixture.yml names, as CI does. Needs gh, or
+    # GSM_RELEASE_TAG, and the network.
+    run "contract fixture"      node "$WS/scripts/card-contract-fixtures.cjs" "$CARD"
+    # The release build, as lint.yml builds it: validate:hacs-release refuses a
+    # development build as unminified, so a plain `build` failed it every time.
+    run "rollup build"          npm run --silent build:release
     # Reads dist/, so it has to follow the build.
     run "HACS release layout"   npm run --silent validate:hacs-release
   else
