@@ -601,6 +601,16 @@ before pushing. Each product repo's `AGENTS.md` carries the detail; the misses
 are reliably `as_dict` wire forms, `raise` branches, and the structural
 refusals of code that parses documents from outside.
 
+**`card full` runs the card's two CI-only stages the way CI does.** The
+contract-fixture test reads every backend fixture from a `GSM_*`/`TC_*_FIXTURE`
+path, so `scripts/card-contract-fixtures.cjs` fetches them for the latest GSM
+prerelease with the card's own fetch script and exports the paths the card's
+`contract-fixture.yml` names — read from that workflow, never listed here. It
+needs `gh` signed in (or `GSM_RELEASE_TAG` set) and the network, and says which
+when it fails. The build is `build:release`, because the HACS release validator
+refuses a development build as unminified; a plain `build` failed it on every
+branch.
+
 `check` prints the checkouts it resolved before it runs anything, because it is
 not necessarily validating the tree you are sitting in. It takes
 `GROWSPACE_BACKEND` / `GROWSPACE_TC` / `GROWSPACE_CARD` / `GROWSPACE_VISION`
