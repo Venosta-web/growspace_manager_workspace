@@ -102,7 +102,7 @@ class EntityCoverageContractTest(unittest.TestCase):
         self.assertEqual(
             counts,
             {
-                "sensor": 212,
+                "sensor": 213,
                 "input_number": 97,
                 "input_boolean": 117,
                 "binary_sensor": 2,
@@ -160,6 +160,29 @@ class EntityCoverageContractTest(unittest.TestCase):
             <= {role.category for role in ROLES}
         )
 
+    def test_flow_meters_are_classifiable_supply_sensors(self) -> None:
+        # GSM retired irrigation_flow_sensors and classifies each placed meter
+        # from its HA metadata on configure_environment: a rate meter must be a
+        # sensor with device class volume_flow_rate, one per placement.
+        manifest = build_card_manifest()
+        entities = {entity["entity_id"]: entity for entity in manifest["entities"]}
+        meters_seen = 0
+        for profile in manifest["profiles"]:
+            environment = profile["services"].get("configure_environment", {})
+            self.assertNotIn("irrigation_flow_sensors", environment)
+            meters = environment.get("flow_meters", [])
+            placements = [meter["placement"] for meter in meters]
+            self.assertEqual(len(set(placements)), len(placements), profile["slug"])
+            for meter in meters:
+                meters_seen += 1
+                self.assertEqual(set(meter), {"entity_id", "placement"})
+                self.assertEqual(meter["placement"], "supply")
+                self.assertTrue(meter["entity_id"].startswith("sensor."))
+                entity = entities[meter["entity_id"]]
+                self.assertEqual(entity["device_class"], "volume_flow_rate")
+                self.assertEqual(entity["unit_of_measurement"], "L/min")
+        self.assertGreater(meters_seen, 0)
+
     def test_irrigation_profiles_expose_distinct_truthful_hardware(self) -> None:
         profiles = {
             profile["profile"]: profile
@@ -171,7 +194,15 @@ class EntityCoverageContractTest(unittest.TestCase):
         monitored_environment = monitored["configure_environment"]
         # Measured at the pump: flow and drain volume, and deliberately no tank.
         self.assertIn("drain_volume_sensors", monitored_environment)
-        self.assertIn("irrigation_flow_sensors", monitored_environment)
+        self.assertEqual(
+            monitored_environment["flow_meters"],
+            [
+                {
+                    "entity_id": "sensor.e2e_irrigation_monitored_irrigation_flow",
+                    "placement": "supply",
+                }
+            ],
+        )
         self.assertNotIn("irrigation_tanks", monitored_environment)
         self.assertEqual(
             set(monitored["set_irrigation_settings"]),
@@ -185,7 +216,7 @@ class EntityCoverageContractTest(unittest.TestCase):
         self.assertTrue(all(row["volume_liters"] == 50 for row in tank_rows))
         # Writable input_number tanks never re-report a steady level.
         self.assertTrue(all(row["stale_after_minutes"] == 0 for row in tank_rows))
-        self.assertNotIn("irrigation_flow_sensors", tanks["configure_environment"])
+        self.assertNotIn("flow_meters", tanks["configure_environment"])
         self.assertNotIn("drain_volume_sensors", tanks["configure_environment"])
         self.assertEqual(
             set(tanks["set_irrigation_settings"]), {"irrigation_pump_entity"}
@@ -204,7 +235,7 @@ class EntityCoverageContractTest(unittest.TestCase):
             self.assertEqual(len(environment["irrigation_tanks"]), 1)
             [tank] = environment["irrigation_tanks"]
             self.assertEqual(tank["stale_after_minutes"], 0)
-            self.assertNotIn("irrigation_flow_sensors", environment)
+            self.assertNotIn("flow_meters", environment)
             self.assertNotIn("drain_volume_sensors", environment)
             self.assertIn(
                 "irrigation_pump_entity",
@@ -333,7 +364,7 @@ class EntityCoverageContractTest(unittest.TestCase):
         self.assertNotIn("vpd_sensor", environment)
 
         # Nothing from an exclusive irrigation-hardware profile leaks in.
-        for field in ("irrigation_tanks", "irrigation_flow_sensors"):
+        for field in ("irrigation_tanks", "flow_meters"):
             self.assertNotIn(field, environment)
 
     def test_multi_telemetry_entities_are_recordable_sensors(self) -> None:
@@ -727,7 +758,7 @@ class EntityCoverageContractTest(unittest.TestCase):
         # the vision profile owns cameras.
         for unrelated in (
             "irrigation_tanks",
-            "irrigation_flow_sensors",
+            "flow_meters",
             "drain_volume_sensors",
             "ph_sensors",
             "camera_entities",

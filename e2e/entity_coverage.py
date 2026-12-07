@@ -967,23 +967,29 @@ ROLES: tuple[CoverageRole, ...] = (
         role_id="irrigation.flow",
         suffix="irrigation_flow",
         description="Irrigation flow rate",
-        field_name="irrigation_flow_sensors",
-        shape="list",
+        # A placed Flow Meter on the supply (GSM ADR-0064). The backend
+        # classifies it from Home Assistant metadata when it is configured, so
+        # it must be a sensor whose device class is volume_flow_rate: a bare
+        # input_number is refused, and irrigation_flow_sensors is retired.
+        field_name="flow_meters",
+        shape="flow_meter",
         unit="L/min",
-        device_class=None,
+        device_class="volume_flow_rate",
         low=0.0,
         high=2.0,
         period_seconds=900,
         category="irrigation",
+        # The monitored profile drives its meter, so it gets a mirrored sensor:
+        # classifiable like real hardware, written through its backing input.
         extra_assignments=(
             Assignment(
                 "irrigation_monitored",
-                "input_number.e2e_{slug}_irrigation_flow",
-                "input_number",
-                Behavior.CONTROLLABLE,
+                "sensor.e2e_{slug}_irrigation_flow",
+                "sensor",
+                Behavior.READ_ONLY,
                 Status.COVERED,
-                generator="input_number",
-                setup=_setup("irrigation_flow_sensors", "list"),
+                generator=MIRROR_SENSOR,
+                setup=_setup("flow_meters", "flow_meter"),
             ),
         ),
         control_minimum=0,
@@ -2289,6 +2295,15 @@ def _assign_setup_value(target: dict[str, Any], record: EntityRecord) -> None:
             # off; the template sims re-render every minute and keep it.
             tank["stale_after_minutes"] = 0
         service.setdefault(setup.field, []).append(tank)
+    elif setup.shape == "flow_meter":
+        # The backend allows one meter per placement; every profile has one,
+        # on the supply.
+        meters = service.setdefault(setup.field, [])
+        if any(meter["placement"] == "supply" for meter in meters):
+            raise ValueError(
+                f"multiple supply flow meters for {record.profile}/{record.slug}"
+            )
+        meters.append({"entity_id": record.entity_id, "placement": "supply"})
     elif setup.shape == "bundle":
         if setup.member is None:
             raise ValueError(f"bundle setup for {record.role_id} has no member")
