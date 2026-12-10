@@ -17,12 +17,27 @@ const {
   walkImportGraph,
   withHacsEntry,
   withHacsRepository,
+  withMarketplaceToken,
 } = require("./card-hacs-update");
 
 const TEST_TARGET = {
   baseUrl: "http://localhost:8124",
   configDir: "/ws/ha-test",
 };
+
+test("Marketplace authorization preserves the entry created by Home Assistant", () => {
+  const entry = { domain: "marketplace", entry_id: "existing", data: { warning_accepted: {} } };
+  const unrelated = { domain: "other", data: {} };
+  const storage = { version: 1, data: { entries: [unrelated, entry] } };
+  const patched = withMarketplaceToken(storage, "test-token");
+  assert.deepEqual(patched.data.entries, [
+    unrelated,
+    { ...entry, data: { warning_accepted: {}, token: "test-token" } },
+  ]);
+  assert.equal(entry.data.token, undefined);
+  assert.equal(withMarketplaceToken(patched, "test-token"), null);
+  assert.throws(() => withMarketplaceToken({ data: { entries: [] } }, "test-token"), /did not create/);
+});
 
 test("refuses the dev instance by port and by config directory", () => {
   // Both halves matter: the port is what a --base-url typo reaches, and the

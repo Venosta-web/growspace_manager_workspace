@@ -45,7 +45,9 @@ const { mainHub } = require("./growspace-repos.cjs");
 
 const CARD_REPOSITORY = "Venosta-web/lovelace-growspace-manager-card";
 const CARD_DIRECTORY = CARD_REPOSITORY.split("/")[1];
+const CARD_ENTRY = "growspace-manager-card.js";
 const HACS_FILES_PREFIX = `/hacsfiles/${CARD_DIRECTORY}`;
+const MARKETPLACE_FILES_PREFIX = `/local/community/${CARD_DIRECTORY}`;
 const DEFAULT_HACS_VERSION = "2.0.5";
 const DEFAULT_BASE_URL = "http://localhost:8124";
 const DEV_PORT = "8123";
@@ -247,6 +249,25 @@ function withHacsEntry(storage, entry) {
   return { ...storage, data: { ...storage.data, entries: [...entries, entry] } };
 }
 
+function withMarketplaceToken(storage, token) {
+  const entries = storage?.data?.entries;
+  assert(Array.isArray(entries), "core.config_entries has no data.entries array");
+  const entry = entries.find(({ domain }) => domain === "marketplace");
+  assert(entry, "Home Assistant did not create its Marketplace entry");
+  if (entry.data.token === token) return null;
+  // Only bootstrap GitHub authorization, which normally uses an interactive
+  // device code. Home Assistant creates the entry; Marketplace owns downloads.
+  return {
+    ...storage,
+    data: {
+      ...storage.data,
+      entries: entries.map((item) =>
+        item === entry ? { ...item, data: { ...item.data, token } } : item,
+      ),
+    },
+  };
+}
+
 /*
  * HACS refuses to register this repository the way a human would — paste the
  * URL, pick "Lovelace" — and the refusal is silent, dispatched as a frontend
@@ -310,7 +331,7 @@ const OPTIONS = new Set([
   "--hacs-version",
   "--github-token",
 ]);
-const SWITCHES = new Set(["--reset", "--help"]);
+const SWITCHES = new Set(["--reset", "--marketplace", "--help"]);
 
 function parseArguments(argv) {
   const options = {};
@@ -603,9 +624,9 @@ function findCardRepository(repositories) {
   );
 }
 
-async function listPlugins(connection) {
+async function listPlugins(connection, domain = "hacs") {
   return command(connection, {
-    type: "hacs/repositories/list",
+    type: `${domain}/repositories/list`,
     categories: ["plugin"],
   });
 }
@@ -645,14 +666,14 @@ async function download(connection, repositoryId, version) {
   return repository ? repository.installed_version : null;
 }
 
-async function entryUrl(connection, baseUrl) {
+async function entryUrl(connection, baseUrl, prefix) {
   const resources = await command(connection, { type: "lovelace/resources" });
   const registered = (resources || []).find((resource) =>
-    String(resource.url).startsWith(HACS_FILES_PREFIX),
+    String(resource.url).split(/[?#]/, 1)[0] === `${prefix}/${CARD_ENTRY}`,
   );
   assert(
     registered,
-    `HACS registered no dashboard resource under ${HACS_FILES_PREFIX}`,
+    `No dashboard entry resource registered under ${prefix}`,
   );
   return new URL(registered.url, baseUrl).toString();
 }
@@ -663,8 +684,8 @@ function filesOnDisk(configDir) {
   return fs.readdirSync(directory).sort();
 }
 
-async function inspect({ connection, baseUrl, configDir, label }) {
-  const url = await entryUrl(connection, baseUrl);
+async function inspect({ connection, baseUrl, configDir, label, prefix = HACS_FILES_PREFIX }) {
+  const url = await entryUrl(connection, baseUrl, prefix);
   const records = await walkImportGraph({
     entryUrl: url,
     fetchModule: (moduleUrl) => fetchText(moduleUrl),
@@ -677,6 +698,60 @@ async function inspect({ connection, baseUrl, configDir, label }) {
   return { label, entry: url, files, modules: records };
 }
 
+async function checkMarketplace({ connection, baseUrl, configDir, fromTag, toTag, report }) {
+  await until("Marketplace to finish starting with GitHub connected", async () => {
+    const info = await connection.send({ type: "marketplace/info" });
+    return info.success && info.result.startup === false && info.result.github_connected;
+  }, { timeoutMs: 300_000, intervalMs: 3000 });
+  await command(connection, { type: "marketplace/warning/accept" });
+
+  const lookup = async () => findCardRepository(await listPlugins(connection, "marketplace"));
+  let repository = await lookup();
+  if (!repository) {
+    await command(connection, {
+      type: "marketplace/repositories/add",
+      repository: CARD_REPOSITORY,
+      category: "plugin",
+    });
+    repository = await lookup();
+  }
+  assert(repository, `Marketplace does not list ${CARD_REPOSITORY}`);
+  const id = String(repository.id);
+  if (repository.installed) {
+    await command(connection, { type: "marketplace/repository/uninstall", repository: id });
+  }
+  assert.equal(filesOnDisk(configDir).length, 0, "Marketplace install must start with an empty card directory");
+  await command(connection, { type: "marketplace/repository/beta", repository: id, show_beta: true });
+
+  const inspectVersion = async (version, label) => {
+    assert.equal((await lookup())?.installed_version, version);
+    report.steps.push(await inspect({
+      connection, baseUrl, configDir, label, prefix: MARKETPLACE_FILES_PREFIX,
+    }));
+  };
+  await command(connection, { type: "marketplace/repository/install", repository: id, version: fromTag });
+  await inspectVersion(fromTag, `after installing ${fromTag}`);
+
+  // The Marketplace panel updates an installed repository through its Update
+  // Entity, the same service used by Home Assistant's Updates page.
+  const info = await command(connection, { type: "marketplace/repository/info", repository_id: id });
+  assert(info.update_entity_id, "Marketplace did not register the card's Update Entity");
+  await command(connection, {
+    type: "call_service",
+    domain: "update",
+    service: "install",
+    target: { entity_id: info.update_entity_id },
+    service_data: { version: toTag },
+  });
+  await inspectVersion(toTag, `after updating to ${toTag}`);
+  assert.notEqual(report.steps[0].entry, report.steps[1].entry, "Marketplace did not refresh the entry resource URL");
+}
+
+function updateReportPath(hub, from, to, marketplace = false) {
+  const directory = marketplace ? "card-marketplace-update" : "card-hacs-update";
+  return path.join(hub, "artifacts", directory, `${from}-to-${to}.json`);
+}
+
 async function main(argv = process.argv.slice(2)) {
   const { options, switches, positional } = parseArguments(argv);
   const [fromTag, toTag] = positional;
@@ -687,6 +762,7 @@ async function main(argv = process.argv.slice(2)) {
         "",
         "  --base-url URL       test instance to drive (default " + DEFAULT_BASE_URL + ")",
         "  --config-dir DIR     its config directory (default <hub>/" + TEST_CONFIG_DIRNAME + ")",
+        "  --marketplace       use built-in Marketplace (Home Assistant 2026.12.1)",
         "  --hacs-version V     HACS release to install there (default " + DEFAULT_HACS_VERSION + ")",
         "  --github-token T     token HACS talks to GitHub with (default: gh auth token)",
         "  --reset              wipe the instance's state and onboard from scratch",
@@ -703,6 +779,8 @@ async function main(argv = process.argv.slice(2)) {
   );
   assertTestInstance({ baseUrl, configDir });
 
+  const marketplace = switches.has("--marketplace");
+  const manager = marketplace ? "Marketplace" : "HACS";
   const hacsVersion = options["--hacs-version"] || DEFAULT_HACS_VERSION;
   const token = githubToken(options["--github-token"]);
   if (!token) {
@@ -713,7 +791,7 @@ async function main(argv = process.argv.slice(2)) {
   }
   const tokenFile = path.join(runtimeWorkspace, ".ha-test-token");
 
-  heading(`HACS ${fromTag} → ${toTag} on ${baseUrl}`);
+  heading(`${manager} ${fromTag} → ${toTag} on ${baseUrl}`);
   log(`  runtime: ${runtimeWorkspace}`);
   log(`  config:  ${configDir}`);
 
@@ -739,7 +817,7 @@ async function main(argv = process.argv.slice(2)) {
       { timeoutMs: 300_000 },
     );
 
-  let restartNeeded = await ensureHacsComponent({ configDir, version: hacsVersion });
+  let restartNeeded = !marketplace && await ensureHacsComponent({ configDir, version: hacsVersion });
   compose(runtimeWorkspace, ["up", "-d", "ha-test"]);
   await waitForApi();
   const accessToken = await onboard({ baseUrl, tokenFile });
@@ -750,14 +828,21 @@ async function main(argv = process.argv.slice(2)) {
   await until(`${storageFile} to be written`, () => fs.existsSync(storageFile), {
     timeoutMs: 120_000,
   });
-  const patched = withHacsEntry(
-    JSON.parse(fs.readFileSync(storageFile, "utf8")),
-    hacsConfigEntry({ token }),
-  );
+  const readStorage = () => JSON.parse(fs.readFileSync(storageFile, "utf8"));
+  if (marketplace) {
+    await until("Home Assistant to save its Marketplace entry", () =>
+      readStorage().data.entries.some(({ domain }) => domain === "marketplace"),
+    { timeoutMs: 120_000 });
+  }
+  const patchStorage = (storage) => marketplace
+    ? withMarketplaceToken(storage, token)
+    : withHacsEntry(storage, hacsConfigEntry({ token }));
+  const patched = patchStorage(readStorage());
   if (patched) {
     compose(runtimeWorkspace, ["stop", "ha-test"]);
-    fs.writeFileSync(storageFile, `${JSON.stringify(patched, null, 2)}\n`);
-    log("  added the HACS config entry");
+    const stoppedStorage = patchStorage(readStorage());
+    if (stoppedStorage) fs.writeFileSync(storageFile, `${JSON.stringify(stoppedStorage, null, 2)}\n`);
+    log(`  configured ${manager} GitHub authorization`);
     restartNeeded = true;
   }
   const restart = async () => {
@@ -775,6 +860,7 @@ async function main(argv = process.argv.slice(2)) {
   let connection = await connect();
   const report = {
     repository: CARD_REPOSITORY,
+    manager,
     from: fromTag,
     to: toTag,
     base_url: baseUrl,
@@ -782,71 +868,75 @@ async function main(argv = process.argv.slice(2)) {
     steps: [],
   };
   try {
-    let info = await waitForHacs(connection);
-    log(`  HACS ${info.version} ready (stage ${info.stage})`);
+    if (marketplace) {
+      await checkMarketplace({ connection, baseUrl, configDir, fromTag, toTag, report });
+    } else {
+      let info = await waitForHacs(connection);
+      log(`  HACS ${info.version} ready (stage ${info.stage})`);
 
-    let repository = await ensureCardRepository(connection);
-    if (!repository) {
-      log(`  HACS would not register ${CARD_REPOSITORY}; writing its store row`);
-      connection.close();
-      compose(runtimeWorkspace, ["stop", "ha-test"]);
-      const storeFile = path.join(configDir, ".storage", "hacs.repositories");
-      const seeded = withHacsRepository(
-        fs.existsSync(storeFile)
-          ? JSON.parse(fs.readFileSync(storeFile, "utf8"))
-          : null,
-        CARD_REPOSITORY_ID,
-        hacsRepositoryRow({ installedVersion: fromTag }),
-      );
-      fs.writeFileSync(storeFile, `${JSON.stringify(seeded, null, 2)}\n`);
-      await restart();
-      connection = await connect();
-      info = await waitForHacs(connection);
-      repository = findCardRepository(await listPlugins(connection));
-      assert(repository, `HACS still does not know ${CARD_REPOSITORY}`);
-    }
-    if (repository.installed) {
-      log(`  removing the ${repository.installed_version} download already there`);
-      await command(connection, {
-        type: "hacs/repository/remove",
-        repository: String(repository.id),
+      let repository = await ensureCardRepository(connection);
+      if (!repository) {
+        log(`  HACS would not register ${CARD_REPOSITORY}; writing its store row`);
+        connection.close();
+        compose(runtimeWorkspace, ["stop", "ha-test"]);
+        const storeFile = path.join(configDir, ".storage", "hacs.repositories");
+        const seeded = withHacsRepository(
+          fs.existsSync(storeFile)
+            ? JSON.parse(fs.readFileSync(storeFile, "utf8"))
+            : null,
+          CARD_REPOSITORY_ID,
+          hacsRepositoryRow({ installedVersion: fromTag }),
+        );
+        fs.writeFileSync(storeFile, `${JSON.stringify(seeded, null, 2)}\n`);
+        await restart();
+        connection = await connect();
+        info = await waitForHacs(connection);
+        repository = findCardRepository(await listPlugins(connection));
+        assert(repository, `HACS still does not know ${CARD_REPOSITORY}`);
+      }
+      if (repository.installed) {
+        log(`  removing the ${repository.installed_version} download already there`);
+        await command(connection, {
+          type: "hacs/repository/remove",
+          repository: String(repository.id),
+        });
+        repository = await ensureCardRepository(connection);
+      }
+      fs.rmSync(path.join(configDir, "www", "community", CARD_DIRECTORY), {
+        recursive: true,
+        force: true,
       });
-      repository = await ensureCardRepository(connection);
+
+      // Every tag this reproduces against is a prerelease; a user who saw the
+      // bug was tracking them, and show_beta is what puts them in reach.
+      await command(connection, {
+        type: "hacs/repository/beta",
+        repository: String(repository.id),
+        show_beta: true,
+      });
+
+      heading(`downloading ${fromTag} through HACS`);
+      log(`  installed version: ${await download(connection, repository.id, fromTag)}`);
+      report.steps.push(
+        await inspect({
+          connection,
+          baseUrl,
+          configDir,
+          label: `after installing ${fromTag}`,
+        }),
+      );
+
+      heading(`updating to ${toTag} through HACS`);
+      log(`  installed version: ${await download(connection, repository.id, toTag)}`);
+      report.steps.push(
+        await inspect({
+          connection,
+          baseUrl,
+          configDir,
+          label: `after updating to ${toTag}`,
+        }),
+      );
     }
-    fs.rmSync(path.join(configDir, "www", "community", CARD_DIRECTORY), {
-      recursive: true,
-      force: true,
-    });
-
-    // Every tag this reproduces against is a prerelease; a user who saw the
-    // bug was tracking them, and show_beta is what puts them in reach.
-    await command(connection, {
-      type: "hacs/repository/beta",
-      repository: String(repository.id),
-      show_beta: true,
-    });
-
-    heading(`downloading ${fromTag} through HACS`);
-    log(`  installed version: ${await download(connection, repository.id, fromTag)}`);
-    report.steps.push(
-      await inspect({
-        connection,
-        baseUrl,
-        configDir,
-        label: `after installing ${fromTag}`,
-      }),
-    );
-
-    heading(`updating to ${toTag} through HACS`);
-    log(`  installed version: ${await download(connection, repository.id, toTag)}`);
-    report.steps.push(
-      await inspect({
-        connection,
-        baseUrl,
-        configDir,
-        label: `after updating to ${toTag}`,
-      }),
-    );
   } finally {
     connection.close();
   }
@@ -854,11 +944,7 @@ async function main(argv = process.argv.slice(2)) {
   const broken = report.steps.flatMap((step) => brokenModules(step.modules));
   report.broken_modules = broken.length;
   report.finished_at = new Date().toISOString();
-  const artifact = path.join(
-    runtimeWorkspace,
-    "artifacts/card-hacs-update",
-    `${fromTag}-to-${toTag}.json`,
-  );
+  const artifact = updateReportPath(runtimeWorkspace, fromTag, toTag, marketplace);
   fs.mkdirSync(path.dirname(artifact), { recursive: true });
   fs.writeFileSync(artifact, `${JSON.stringify(report, null, 2)}\n`);
 
@@ -892,9 +978,11 @@ module.exports = {
   parseModuleSpecifiers,
   resolveSpecifier,
   ulid,
+  updateReportPath,
   walkImportGraph,
   withHacsEntry,
   withHacsRepository,
+  withMarketplaceToken,
 };
 
 if (require.main === module) {
