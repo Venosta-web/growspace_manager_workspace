@@ -7,6 +7,7 @@ const {
   annotationLines,
   brokenModuleRows,
   jobSummary,
+  reportPath,
   moduleName,
   parseArguments,
   previousReleaseTag,
@@ -198,6 +199,13 @@ test("the summary states the verdict, both tags and the file counts", () => {
 test("the ?hacstag the entry carries is not part of a module's name", () => {
   assert.equal(moduleName("http://h/hacsfiles/card/entry.js?hacstag=105217085413048"), "entry.js");
   assert.equal(moduleName("/hacsfiles/card/chunk.js"), "chunk.js");
+});
+
+test("HACS and Marketplace report the same pair independently", () => {
+  assert.equal(reportPath("hub", "v1", "v2"), "hub/artifacts/card-hacs-update/v1-to-v2.json");
+  assert.equal(reportPath("hub", "v1", "v2", true), "hub/artifacts/card-marketplace-update/v1-to-v2.json");
+  assert.match(jobSummary({ from: "v1", to: "v2", rows: [], manager: "Marketplace" }),
+    /Marketplace update check — every module served/);
 });
 
 test("unknown arguments go to card-hacs-update instead of being rejected here", () => {

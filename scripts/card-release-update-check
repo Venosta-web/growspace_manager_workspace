@@ -34,7 +34,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 
-const { CARD_REPOSITORY } = require("./card-hacs-update");
+const { CARD_REPOSITORY, updateReportPath } = require("./card-hacs-update");
 const { mainHub } = require("./growspace-repos.cjs");
 
 const RELEASES_PER_PAGE = 100;
@@ -130,18 +130,18 @@ function escapeAnnotation(value) {
  * opening logs, so every annotation names the missing chunk and both tags —
  * the title is what the run summary shows, and it has to stand alone there.
  */
-function annotationLines({ from, to, rows, failure = null }) {
+function annotationLines({ from, to, rows, failure = null, manager = "HACS" }) {
   if (failure) {
     return [
       `::error title=${escapeAnnotation(
-        `HACS ${from} → ${to} could not be checked`,
+        `${manager} ${from} → ${to} could not be checked`,
       )}::${escapeAnnotation(failure)}`,
     ];
   }
   const shown = rows.slice(0, MAX_ANNOTATIONS).map((row) => {
     const importer = row.importer ? `, imported by ${row.importer}` : "";
     return `::error title=${escapeAnnotation(
-      `HACS ${from} → ${to} does not serve ${row.module}`,
+      `${manager} ${from} → ${to} does not serve ${row.module}`,
     )}::${escapeAnnotation(
       `HTTP ${row.status} for ${row.url} ${row.step}${importer}`,
     )}`;
@@ -150,7 +150,7 @@ function annotationLines({ from, to, rows, failure = null }) {
   if (hidden > 0) {
     shown.push(
       `::error title=${escapeAnnotation(
-        `HACS ${from} → ${to} is missing ${rows.length} modules`,
+        `${manager} ${from} → ${to} is missing ${rows.length} modules`,
       )}::${escapeAnnotation(
         `${hidden} further missing module${hidden === 1 ? "" : "s"} are named in the run's report artifact`,
       )}`,
@@ -159,11 +159,11 @@ function annotationLines({ from, to, rows, failure = null }) {
   return shown;
 }
 
-function jobSummary({ from, to, rows, report = null, failure = null, skipped = null }) {
-  if (skipped) return [`### HACS update check — skipped`, "", skipped, ""].join("\n");
+function jobSummary({ from, to, rows, report = null, failure = null, skipped = null, manager = "HACS" }) {
+  if (skipped) return [`### ${manager} update check — skipped`, "", skipped, ""].join("\n");
   if (failure) {
     return [
-      `### HACS update check — could not run`,
+      `### ${manager} update check — could not run`,
       "",
       `\`${from}\` → \`${to}\``,
       "",
@@ -177,12 +177,12 @@ function jobSummary({ from, to, rows, report = null, failure = null, skipped = n
       (total, step) => total + (step.modules || []).length,
       0,
     );
-    lines.push(`### HACS update check — every module served`, "");
+    lines.push(`### ${manager} update check — every module served`, "");
     lines.push(`\`${from}\` → \`${to}\``, "");
     lines.push(`${walked} modules walked across both installs, all 200.`, "");
   } else {
     lines.push(
-      `### HACS update check — ${rows.length} module${rows.length === 1 ? "" : "s"} not served`,
+      `### ${manager} update check — ${rows.length} module${rows.length === 1 ? "" : "s"} not served`,
       "",
     );
     lines.push(`\`${from}\` → \`${to}\``, "");
@@ -238,11 +238,11 @@ function log(message = "") {
   console.log(message);
 }
 
-function emit({ from, to, rows, report, failure, skipped }) {
-  const summary = jobSummary({ from, to, rows, report, failure, skipped });
+function emit({ from, to, rows, report, failure, skipped, manager }) {
+  const summary = jobSummary({ from, to, rows, report, failure, skipped, manager });
   log();
   log(summary.replace(/^#+ /gm, "").trimEnd());
-  if (!skipped) for (const line of annotationLines({ from, to, rows, failure })) log(line);
+  if (!skipped) for (const line of annotationLines({ from, to, rows, failure, manager })) log(line);
   if (process.env.GITHUB_STEP_SUMMARY) {
     fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary}\n`);
   }
@@ -281,13 +281,11 @@ function releasePageFetcher({ repository, token }) {
   };
 }
 
-function reportPath(hub, from, to) {
-  return path.join(hub, "artifacts/card-hacs-update", `${from}-to-${to}.json`);
-}
-
 async function main(argv = process.argv.slice(2)) {
   const { options, switches, passthrough } = parseArguments(argv);
   const tag = options["--tag"];
+  const marketplace = passthrough.includes("--marketplace");
+  const manager = marketplace ? "Marketplace" : "HACS";
   if (!tag || switches.has("--help")) {
     log(
       [
@@ -300,7 +298,7 @@ async function main(argv = process.argv.slice(2)) {
         "  --resolve-only       print the pair that would be checked and stop",
         "",
         "Anything else is passed to ./scripts/card-hacs-update — --reset,",
-        "--base-url, --config-dir, --hacs-version, --github-token.",
+        "--base-url, --config-dir, --hacs-version, --github-token, --marketplace.",
       ].join("\n"),
     );
     return switches.has("--help") ? 0 : 2;
@@ -317,15 +315,15 @@ async function main(argv = process.argv.slice(2)) {
 
   if (!from) {
     const skipped = `\`${tag}\` is the first release on its channel — there is no earlier tag to update from.`;
-    emit({ from: null, to: tag, rows: [], report: null, failure: null, skipped });
+    emit({ from: null, to: tag, rows: [], report: null, failure: null, skipped, manager });
     return 0;
   }
 
-  log(`checking the HACS update ${from} → ${tag} of ${repository}`);
+  log(`checking the ${manager} update ${from} → ${tag} of ${repository}`);
   if (switches.has("--resolve-only")) return 0;
 
   const hub = mainHub();
-  const artifact = reportPath(hub, from, tag);
+  const artifact = updateReportPath(hub, from, tag, marketplace);
   fs.rmSync(artifact, { force: true });
 
   const reproducer = path.join(__dirname, "card-hacs-update");
@@ -347,13 +345,14 @@ async function main(argv = process.argv.slice(2)) {
       report: null,
       failure: `scripts/card-hacs-update exited ${run.status ?? run.signal} before it walked the entry's imports, so this release is unverified. Its output is above; no report was written to ${path.relative(hub, artifact)}.`,
       skipped: null,
+      manager,
     });
     return 1;
   }
 
   const report = JSON.parse(fs.readFileSync(artifact, "utf8"));
   const rows = brokenModuleRows(report);
-  emit({ from, to: tag, rows, report, failure: null, skipped: null });
+  emit({ from, to: tag, rows, report, failure: null, skipped: null, manager });
   return rows.length === 0 ? 0 : 1;
 }
 
@@ -366,7 +365,7 @@ module.exports = {
   parseArguments,
   previousReleaseTag,
   releaseChannel,
-  reportPath,
+  reportPath: updateReportPath,
   resolvePreviousTag,
 };
 
@@ -380,7 +379,7 @@ if (require.main === module) {
       if (process.env.GITHUB_STEP_SUMMARY) {
         fs.appendFileSync(
           process.env.GITHUB_STEP_SUMMARY,
-          `### HACS update check — could not run\n\n${error.message || error}\n`,
+          `### ${process.argv.includes("--marketplace") ? "Marketplace" : "HACS"} update check — could not run\n\n${error.message || error}\n`,
         );
       }
       process.exitCode = 1;

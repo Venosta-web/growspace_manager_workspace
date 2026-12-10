@@ -59,8 +59,7 @@ logger:
 # NOTE: no `lovelace.resources` block here on purpose — the HACS install flow
 # must register the resource itself. If the card only works when you hand-add
 # the resource, that is a packaging bug worth catching before release.
-lovelace:
-  mode: storage
+# Lovelace resource storage is the default. HA 2026.12 removes `mode`.
 
 recorder:
   purge_keep_days: 1
