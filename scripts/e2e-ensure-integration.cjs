@@ -18,6 +18,32 @@ async function postJson(baseUrl, token, pathname, data) {
   return body ? JSON.parse(body) : null;
 }
 
+// Since v1.3.0 the flow ends by asking for a first growspace; v1.2.3 and older
+// create the entry straight after the `user` form. The growspace is one of its
+// own so every capability profile is still created as declared, and its name
+// avoids the `E2E ` prefix because preflight reports an undeclared `E2E ...`
+// growspace as a duplicated profile.
+async function createIntegrationEntry(post, { name = 'Growspace Manager', firstGrowspace = 'First Run' } = {}) {
+  const started = await post('/api/config/config_entries/flow', { handler: 'growspace_manager' });
+  if (started.type !== 'form' || started.step_id !== 'user' || !started.flow_id) {
+    throw new Error(`Could not start Growspace Manager config flow: ${JSON.stringify(started)}`);
+  }
+  const submit = (data) => post(`/api/config/config_entries/flow/${started.flow_id}`, data);
+  let completed = await submit({ name });
+  if (completed.type === 'form' && completed.step_id === 'add_growspace') {
+    completed = await submit({
+      name: firstGrowspace,
+      rows: 1,
+      plants_per_row: 1,
+      setup_preset: 'simple_soil_tent',
+    });
+  }
+  if (completed.type !== 'create_entry') {
+    throw new Error(`Could not create Growspace Manager config entry: ${JSON.stringify(completed)}`);
+  }
+  return completed.result?.entry_id;
+}
+
 // Home Assistant answers its HTTP API before the integration has finished
 // setting up, and setup grows with the number of simulated entities, so an
 // entry read once immediately after a restart is a race rather than a verdict.
@@ -53,22 +79,8 @@ async function ensureIntegration({
     return { created: false, entryId: entries[0].entry_id };
   }
 
-  const started = await post(baseUrl, token, '/api/config/config_entries/flow', {
-    handler: 'growspace_manager',
-  });
-  if (started.type !== 'form' || started.step_id !== 'user' || !started.flow_id) {
-    throw new Error(`Could not start Growspace Manager config flow: ${JSON.stringify(started)}`);
-  }
-  const completed = await post(
-    baseUrl,
-    token,
-    `/api/config/config_entries/flow/${started.flow_id}`,
-    { name: 'Growspace Manager' },
-  );
-  if (completed.type !== 'create_entry') {
-    throw new Error(`Could not create Growspace Manager config entry: ${JSON.stringify(completed)}`);
-  }
-  return { created: true, entryId: completed.result?.entry_id };
+  const entryId = await createIntegrationEntry((pathname, data) => post(baseUrl, token, pathname, data));
+  return { created: true, entryId };
 }
 
 function readOption(argv, name, fallback) {
@@ -104,7 +116,7 @@ async function main(argv = process.argv.slice(2)) {
   }
 }
 
-module.exports = { ensureIntegration };
+module.exports = { createIntegrationEntry, ensureIntegration };
 
 if (require.main === module) {
   main().catch((error) => {

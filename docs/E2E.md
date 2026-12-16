@@ -572,6 +572,11 @@ above, and writes the resulting IDs back into
 outright, so a rerun replaces it rather than growing it, while fields outside
 that profile's generated service payload remain untouched.
 
+A fresh instance holds one growspace more than that. Growspace Manager's config
+flow has asked for a first growspace since v1.3.0, so `provision` submits a 1x1
+one named "First Run" that belongs to no profile. It deliberately does not start
+with `E2E `: preflight reads an undeclared `E2E ...` growspace as a duplicate.
+
 A growspace's own entities are named after the growspace, its simulated sensors
 after the profile slug. Setup matches an existing growspace on the declared
 name and preflight reads the `overview_entity_id` the manifest states, so
