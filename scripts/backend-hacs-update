@@ -20,6 +20,7 @@ const {
   waitForHacs,
   withHacsEntry,
 } = require("./card-hacs-update");
+const { createIntegrationEntry } = require("./e2e-ensure-integration.cjs");
 
 const { mainHub } = require("./growspace-repos.cjs");
 
@@ -379,19 +380,10 @@ async function main(argv = process.argv.slice(2)) {
       assert.equal(result.status, 200, `${route}: ${result.body}`);
       return result.json;
     };
-    const flow = await post("/api/config/config_entries/flow", {
-      handler: "growspace_manager",
-      show_advanced_options: false,
+    await createIntegrationEntry(post, {
+      name: NAME,
+      firstGrowspace: `${NAME} first run`,
     });
-    const entry = await post(
-      `/api/config/config_entries/flow/${flow.flow_id}`,
-      { name: NAME },
-    );
-    assert.equal(
-      entry.type,
-      "create_entry",
-      "from release config flow did not finish",
-    );
     await until(
       "backend services",
       async () =>
