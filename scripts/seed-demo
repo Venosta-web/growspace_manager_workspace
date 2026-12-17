@@ -2,9 +2,10 @@
 """
 Seed the dev instance's Demo Tent with the content a demo walks through.
 
-  ./scripts/seed-demo                          # plants, Vision, tissue culture
+  ./scripts/seed-demo                          # plants, Vision, calibration, TC
   ./scripts/seed-demo --growspace "E2E Vision"
   ./scripts/seed-demo --no-vision              # skip the Vision history
+  ./scripts/seed-demo --no-calibration         # skip the Calibration evidence
   ./scripts/seed-demo --no-tc                  # skip the tissue-culture bench
   ./scripts/seed-demo --list                   # what can be targeted
   ./scripts/seed-demo --clear                  # remove what this seeded
@@ -22,18 +23,18 @@ shipped implementation, exactly as if a grower had typed them into the card. The
 one thing that is invented is the calendar: stage dates are expressed as days
 before today, so the tent reads the same on any day it is seeded.
 
-Neither of the other two halves is reimplemented here. `seed-vision-history`
-owns the Vision Checkup evidence and `seed-tc-world` owns the tissue-culture
-bench; this script calls both, so none of the three can drift and one command
-leaves a fresh clone demo-ready.
+None of the other parts is reimplemented here. `seed-vision-history` owns the
+Vision Checkup evidence, `seed-calibration` the metered deliveries and
+`seed-tc-world` the tissue-culture bench; this script calls all three, so none
+of them can drift and one command leaves a fresh clone demo-ready.
 
 Prerequisites: Home Assistant must be up with the growspace already declared
 (`./scripts/ha dev up`, then `./scripts/e2e provision` on a fresh clone), and a
 long-lived token in `.ha-token` (`./scripts/ha dev token`). The delegated Vision
-seeding additionally needs the Vision App; `--no-vision` skips it. The tissue
-culture bench is written straight to its store and therefore needs a Home
-Assistant restart afterwards, which `seed-tc-world` says for itself; `--no-tc`
-skips it.
+seeding additionally needs the Vision App; `--no-vision` skips it. The
+Calibration evidence and the tissue-culture bench are written straight to their
+stores and therefore need a Home Assistant restart afterwards, which both
+scripts say for themselves; `--no-calibration` and `--no-tc` skip them.
 """
 
 from __future__ import annotations
@@ -83,6 +84,7 @@ TOKEN_FILE = pathlib.Path(os.environ.get("E2E_TOKEN_FILE", WORKSPACE / ".ha-toke
 HA_URL = os.environ.get("HA_BASE_URL", "http://127.0.0.1:8123")
 
 SEED_VISION_HISTORY = HERE / "scripts" / "seed-vision-history"
+SEED_CALIBRATION = HERE / "scripts" / "seed-calibration"
 SEED_TC_WORLD = HERE / "scripts" / "seed-tc-world"
 COVERAGE = HERE / "e2e" / "entity_coverage.py"
 
@@ -687,7 +689,7 @@ def clear_plants(hass: HomeAssistant, plants: list[Plant]) -> int:
 
 
 # --------------------------------------------------------------------------
-# the two halves this script does not own
+# the three parts this script does not own
 #
 # The Vision evidence and the tissue-culture bench each have a script of their
 # own, and each is worth running alone; this one calls them so that the demo is
@@ -708,6 +710,11 @@ def delegate(script: pathlib.Path, arguments: list[str]) -> int:
 def seed_vision_history(target: Growspace, extra: list[str]) -> int:
     """Delegate to ./scripts/seed-vision-history for the Vision Checkup history."""
     return delegate(SEED_VISION_HISTORY, ["--growspace", target.growspace_id, *extra])
+
+
+def seed_calibration(target: Growspace, extra: list[str]) -> int:
+    """Delegate to ./scripts/seed-calibration for the metered deliveries."""
+    return delegate(SEED_CALIBRATION, ["--growspace", target.growspace_id, *extra])
 
 
 def seed_tc_world(extra: list[str]) -> int:
@@ -737,6 +744,11 @@ def parse_args(argv):
         "--no-vision",
         action="store_true",
         help="skip the delegated Vision Checkup history",
+    )
+    parser.add_argument(
+        "--no-calibration",
+        action="store_true",
+        help="skip the delegated Calibration evidence",
     )
     parser.add_argument(
         "--no-tc",
@@ -778,6 +790,9 @@ def main(argv) -> int:
     print(f"  instance:  {HA_URL}")
     print(f"  growspace: {target.name}  ({target.growspace_id})")
 
+    # Only the demo growspace has the pump, meter, tank and valves it is about.
+    calibration = not args.no_calibration and target.name == DEFAULT_GROWSPACE
+
     if args.clear:
         removed = clear_plants(hass, plants)
         print(
@@ -788,6 +803,10 @@ def main(argv) -> int:
         if not args.no_vision:
             print("  clearing the Vision evidence ...")
             status = seed_vision_history(target, ["--clear"]) or status
+        if calibration:
+            print()
+            print("  clearing the Calibration evidence ...")
+            status = seed_calibration(target, ["--clear"]) or status
         if not args.no_tc:
             print()
             print("  clearing the tissue-culture bench ...")
@@ -832,8 +851,27 @@ def main(argv) -> int:
                 "Retry it on its own once the Vision App is up."
             )
 
-    # The bench goes last so that its Home Assistant restart requirement — the
-    # one thing here that is not live through the API — is the last thing said.
+    if calibration:
+        print()
+        print("  seeding the Calibration evidence ...")
+        calibration_status = seed_calibration(target, [])
+        if calibration_status != 0:
+            print()
+            print(
+                "  NOTE: the roster is in place; only the Calibration evidence failed."
+            )
+        status = status or calibration_status
+    elif args.no_calibration:
+        print()
+        print("  Calibration evidence skipped. Seed it with:")
+        print("    ./scripts/seed-calibration")
+    else:
+        print()
+        print(f"  Calibration evidence is seeded into {DEFAULT_GROWSPACE} only.")
+
+    # The bench goes last so that the Home Assistant restart it and the
+    # Calibration evidence both need — they are the parts that are not live
+    # through the API — is the last thing said.
     if args.no_tc:
         print()
         print("  Tissue culture skipped. Seed it with:")

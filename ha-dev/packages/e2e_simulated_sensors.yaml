@@ -1542,6 +1542,18 @@ template:
         state: >-
           {{ states('input_number.sim_e2e_irrigation_monitored_irrigation_flow') | float(0) | round(2) if is_state('input_boolean.sim_e2e_irrigation_monitored_manual_telemetry', 'on') else (1.0 + 1.0 * sin( ((as_timestamp(now()) + 0) % 900) / 900 * 2 * pi )) | round(2) }}
   # ---------------------------------------------------------------
+  # cumulative water meters (they read what was last written)
+  # ---------------------------------------------------------------
+  - sensor:
+      - name: e2e demo water_meter
+        unique_id: e2e_demo_water_meter
+        unit_of_measurement: "L"
+        device_class: water
+        state_class: total_increasing
+        state: >-
+          {{ states('input_number.sim_e2e_demo_water_meter') }}
+        availability: "{{ has_value('input_number.sim_e2e_demo_water_meter') }}"
+  # ---------------------------------------------------------------
   # fixed outdoor conditions (modern template-weather schema)
   # ---------------------------------------------------------------
   - weather:
@@ -1851,6 +1863,39 @@ template:
           action: input_boolean.turn_off
           target:
             entity_id: input_boolean.e2e_climate_plain_dehumidifier_switch
+      - name: sim e2e demo zone valve 1
+        unique_id: sim_e2e_demo_zone_valve_1
+        state: "{{ is_state('input_boolean.sim_e2e_demo_zone_valve_1', 'on') }}"
+        turn_on:
+          action: input_boolean.turn_on
+          target:
+            entity_id: input_boolean.sim_e2e_demo_zone_valve_1
+        turn_off:
+          action: input_boolean.turn_off
+          target:
+            entity_id: input_boolean.sim_e2e_demo_zone_valve_1
+      - name: sim e2e demo zone valve 2
+        unique_id: sim_e2e_demo_zone_valve_2
+        state: "{{ is_state('input_boolean.sim_e2e_demo_zone_valve_2', 'on') }}"
+        turn_on:
+          action: input_boolean.turn_on
+          target:
+            entity_id: input_boolean.sim_e2e_demo_zone_valve_2
+        turn_off:
+          action: input_boolean.turn_off
+          target:
+            entity_id: input_boolean.sim_e2e_demo_zone_valve_2
+      - name: sim e2e demo irrigation_pump
+        unique_id: sim_e2e_demo_irrigation_pump
+        state: "{{ is_state('input_boolean.sim_e2e_demo_irrigation_pump', 'on') }}"
+        turn_on:
+          action: input_boolean.turn_on
+          target:
+            entity_id: input_boolean.sim_e2e_demo_irrigation_pump
+        turn_off:
+          action: input_boolean.turn_off
+          target:
+            entity_id: input_boolean.sim_e2e_demo_irrigation_pump
       - name: sim e2e veg dehumidifier
         unique_id: sim_e2e_veg_dehumidifier
         state: >-
@@ -3126,6 +3171,12 @@ template:
               entity_id: input_boolean.e2e_lighting_growlight_dimmable
 
 input_boolean:
+  sim_e2e_demo_zone_valve_1:
+    name: sim e2e demo zone valve 1
+    initial: false
+  sim_e2e_demo_zone_valve_2:
+    name: sim e2e demo zone valve 2
+    initial: false
   sim_e2e_vwc_veg_irrigation_pump_stuck:
     name: sim e2e vwc_veg irrigation_pump_stuck
     initial: false
@@ -3160,6 +3211,9 @@ input_boolean:
     initial: false
   sim_e2e_irrigation_tanks_irrigation_pump:
     name: sim e2e irrigation_tanks irrigation_pump
+    initial: false
+  sim_e2e_demo_irrigation_pump:
+    name: sim e2e demo irrigation_pump
     initial: false
   sim_e2e_veg_drain_pump:
     name: sim e2e veg drain_pump
@@ -3763,6 +3817,22 @@ input_number:
     step: 1
     initial: 60
     unit_of_measurement: "%"
+    mode: box
+  e2e_demo_irrigation_tank:
+    name: e2e demo irrigation_tank
+    min: 0
+    max: 100
+    step: 1
+    initial: 80
+    unit_of_measurement: "%"
+    mode: box
+  sim_e2e_demo_water_meter:
+    name: sim e2e demo water_meter
+    min: 0
+    max: 100000
+    step: 0.001
+    initial: 5.0
+    unit_of_measurement: "L"
     mode: box
   e2e_lighting_growlight_dimmable_brightness:
     name: e2e lighting growlight dimmable brightness

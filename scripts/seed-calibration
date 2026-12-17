@@ -1,0 +1,902 @@
+#!/usr/bin/env python3
+"""
+Seed the Demo Tent's Calibration evidence, so its surfaces have a verdict to show.
+
+  ./scripts/seed-calibration            # split the tent, seed six metered days
+  ./scripts/seed-calibration --report   # what the store says, change nothing
+  ./scripts/seed-calibration --clear    # remove the evidence this seeded
+
+A fresh tent reads "Unverified, 0 samples" in every zone for days: Calibration
+Confidence needs five metered shots, a Tank-Pump Disagreement two judged days,
+and neither can be had on the afternoon of a demo. This gives the tent the six
+days it would have needed, and the story they tell is one a grower meets:
+
+  * Zone 1's emitters deliver what they are configured to    -> Verified
+  * Zone 2's deliver 40% more than configured                -> Disputed, and a
+    Calibration Proposal in Repairs
+  * three nights ago the supply started to leak              -> Unattributed
+    Flow on the meter, and a tank that drops further than the pump can explain
+
+**Only the readings are invented.** What the meter, the tank and the pump
+reported, and when, is declared below; nothing else is. The readings go through
+the integration's own `DeliveryAttempt` lifecycle, `metered_liters`,
+`MeterFlowWatch`, `TankWaterTracker` and `compare_day`, imported out of the
+backend checkout, and the stages, the day verdicts and the raised signal are
+what those return. If they stop returning the story above, this refuses to write
+rather than adjust a verdict.
+
+**The evidence is written to the store, not through a service.** No service takes
+a backdated shot, for the same good reason no TC command takes a backdated act.
+Everything a service can do is done by one: the zones, their valves and their
+flow rates are set on the running instance.
+
+**Home Assistant holds this state in memory**, so restart it afterwards. Before
+writing, this waits for Home Assistant's own save of the new layout to land,
+because a save still pending would put the old record back over the seeded one.
+
+The evidence is real to the integration, so it ages like any other. Attempts are
+kept seven days, and a zone needs five, so a zone's stage fades four to five days
+after seeding. Rerun this then: evidence that still holds is left exactly as it
+is, and evidence that has faded is replaced.
+
+Prerequisites: Home Assistant up with the demo growspace provisioned
+(`./scripts/e2e provision`) and a token in `.ha-token`, the two things
+`seed-demo` needs, and the backend checkout with its `.venv`
+(`GROWSPACE_BACKEND` selects another). That checkout has to be the one the
+instance serves: it decides the shape of what is written.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import importlib
+import importlib.util
+import os
+import pathlib
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, replace
+from datetime import date, datetime, timedelta
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+# --------------------------------------------------------------------------
+# checkouts — the runtime is the MAIN hub checkout's, the declarations are this
+# checkout's, and the rules are the backend checkout's. See seed-vision-history.
+# --------------------------------------------------------------------------
+HERE = pathlib.Path(__file__).resolve().parent.parent
+
+
+def growspace_repos(*args: str) -> pathlib.Path:
+    """Ask scripts/growspace-repos, the one place hub tooling locates a checkout."""
+    return pathlib.Path(
+        subprocess.run(
+            [str(HERE / "scripts" / "growspace-repos"), *args],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+    )
+
+
+WORKSPACE = growspace_repos("--hub")
+HA_DEV = WORKSPACE / "ha-dev"
+TOKEN_FILE = pathlib.Path(os.environ.get("E2E_TOKEN_FILE", WORKSPACE / ".ha-token"))
+HA_URL = os.environ.get("HA_BASE_URL", "http://127.0.0.1:8123")
+COVERAGE = HERE / "e2e" / "entity_coverage.py"
+BACKEND = pathlib.Path(
+    os.environ.get("GROWSPACE_BACKEND", growspace_repos("growspace_manager"))
+).resolve()
+
+DOMAIN = "growspace_manager"
+DEFAULT_GROWSPACE = "Demo Tent"
+
+# Every seeded attempt's ID starts with this and goes on to name the day it was
+# seeded, which is all --clear needs to know what else belongs to it.
+ATTEMPT_PREFIX = "seed-calibration-"
+
+
+def die(message: str) -> None:
+    """Exit with a message on stderr."""
+    sys.exit(f"error: {message}")
+
+
+# --------------------------------------------------------------------------
+# what is invented
+#
+# Two shots a zone a day, over the six whole days the integration judges. The
+# two ratios are what each zone's emitters really pass per litre configured.
+# 1.4 is deliberately nowhere near a unit mix-up (3.785, 0.264, 1000), which the
+# unit guard would answer by withholding Apply from the proposal.
+#
+# The pump's figure is an estimate from ON time, so it misses zone 2's extra
+# water every day, and that alone stays inside the 25% a day may differ by. The
+# leak is what pushes the tank past it.
+# --------------------------------------------------------------------------
+@dataclass(frozen=True)
+class ZonePlan:
+    """One zone as the demo declares it, and what its emitters really deliver."""
+
+    name: str
+    delivers: float  # litres through the meter per litre configured
+    minute: int  # past the hour its shots start
+    stage: str
+
+
+ZONES = (
+    ZonePlan("Front rows", 1.02, 0, "verified"),
+    ZonePlan("Back rows", 1.40, 10, "disputed"),
+)
+FLOW_RATE_ML_PER_SEC = 15.0
+SHOT_SECONDS = 100
+SHOT_HOURS = (8, 18)
+DAYS = 6
+LEAK_DAYS = 3
+LEAK_HOURS = (3, 4)
+LEAK_LITERS = 1.0  # at each of those hours
+TANK_START_PERCENT = 95.0
+METER_START_LITERS = 1240.0
+
+# Home Assistant ticks the calibration every minute and batches its save for
+# another, so a new layout is on disk within a little over two.
+SETTLE_SECONDS = 240
+
+
+def leak_on(days_ago: int) -> float:
+    """Litres the supply leaked `days_ago` days before the seeding."""
+    return LEAK_LITERS * len(LEAK_HOURS) if 1 <= days_ago <= LEAK_DAYS else 0.0
+
+
+# --------------------------------------------------------------------------
+# imported implementations — nothing below is reimplemented here
+# --------------------------------------------------------------------------
+def load_backend() -> SimpleNamespace:
+    """Import the integration's calibration modules from the backend checkout.
+
+    Run by that checkout's own interpreter, so this is the plain package import
+    its tests make rather than the namespace trick `seed-vision-history` needs:
+    the meter arithmetic converts units with Home Assistant's own converters.
+    """
+    sys.path.insert(0, str(BACKEND))
+    names = {
+        "attempt": "domain.delivery_attempt",
+        "confidence": "domain.calibration_confidence",
+        "disagreement": "domain.tank_pump_disagreement",
+        "flow": "domain.unattributed_flow",
+        "meter": "domain.flow_meter",
+        "window": "domain.metering_window",
+        "models": "models",
+        "store": "delivery_attempt_store",
+        "tank": "tank_water_tracker",
+    }
+    try:
+        return SimpleNamespace(
+            **{
+                key: importlib.import_module(f"custom_components.{DOMAIN}.{name}")
+                for key, name in names.items()
+            }
+        )
+    except (ImportError, SyntaxError) as error:
+        die(
+            f"cannot import the calibration modules from {BACKEND}: {error}\n"
+            "       it needs a backend with Unattributed Flow; bring the main"
+            " checkout up to date with\n"
+            "       ./scripts/sync-main backend, or select one with GROWSPACE_BACKEND"
+        )
+
+
+def use_backend_interpreter() -> None:
+    """Continue under the backend checkout's own venv, which has Home Assistant."""
+    python = BACKEND / ".venv" / "bin" / "python"
+    if not python.exists():
+        die(f"no {python}; build that checkout's environment first")
+    if pathlib.Path(sys.prefix).resolve() != (BACKEND / ".venv").resolve():
+        sys.stdout.flush()
+        os.execv(python, [str(python), __file__, *sys.argv[1:]])
+
+
+def declared_valves() -> list[str]:
+    """The demo growspace's zone valves, as the entity contract declares them."""
+    spec = importlib.util.spec_from_file_location("entity_coverage", COVERAGE)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return [
+        record.entity_id
+        for record in module.expand_entities()
+        if record.profile == "demo" and record.role_id == "irrigation.zone_valve"
+    ]
+
+
+# --------------------------------------------------------------------------
+# the tent the evidence is about
+# --------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Zone:
+    """One irrigation zone as the running instance reports it."""
+
+    id: str
+    name: str
+    valves: tuple[str, ...]
+    pump_flow_rate_ml_per_sec: float
+
+
+@dataclass(frozen=True)
+class Tent:
+    """Everything about the growspace that decides what its evidence means."""
+
+    growspace_id: str
+    pump: str
+    meter: str
+    meter_attributes: dict
+    tank: str
+    tank_liters: float
+    zones: tuple[Zone, ...]
+    timezone: ZoneInfo
+
+    @property
+    def growspace(self) -> SimpleNamespace:
+        """The three fields `growspace_confidence` reads off a Growspace."""
+        meter = SimpleNamespace(entity_id=self.meter, placement="supply")
+        return SimpleNamespace(
+            irrigation_zones=self.zones,
+            environment_config=SimpleNamespace(flow_meters=[meter]),
+        )
+
+
+@dataclass(frozen=True)
+class Evidence:
+    """One growspace's delivery record, as far as calibration reads it."""
+
+    attempts: tuple
+    disagreement: object
+    unattributed: object
+
+
+# --------------------------------------------------------------------------
+# six days of readings, read by the integration
+# --------------------------------------------------------------------------
+def build(gsm: SimpleNamespace, tent: Tent, today: date) -> Evidence:
+    """Run the declared days through the backend's own evidence code."""
+    meta = gsm.meter.classify_flow_meter(tent.meter, tent.meter_attributes)
+    tank = gsm.models.IrrigationTank(
+        sensor_entity=tent.tank, volume_liters=tent.tank_liters
+    )
+    tracker = gsm.tank.TankWaterTracker(tank)
+    watch = gsm.flow.MeterFlowWatch()
+    unattributed = gsm.flow.UnattributedFlow()
+    attempts = []
+    drawn = 0.0
+    first = today - timedelta(days=DAYS)
+
+    def local(day: date, hour: int, minute: int = 0) -> datetime:
+        return datetime(
+            day.year, day.month, day.day, hour, minute, tzinfo=tent.timezone
+        ).astimezone(ZoneInfo("UTC"))
+
+    def reading(at: datetime):
+        """What the meter's register shows now, to the centilitre it displays."""
+        value = round(METER_START_LITERS + drawn, 2)
+        return gsm.window.MeterReading(at, value)
+
+    def report(at: datetime):
+        """The meter and the tank both report where they stand."""
+        nonlocal watch, unattributed
+        seen = reading(at)
+        watch, flow = watch.read(seen, meta, tent.timezone)
+        unattributed = unattributed.added(tent.meter, flow)
+        level = TANK_START_PERCENT - 100 * drawn / tent.tank_liters
+        tracker.record_level(round(level, 2), at.isoformat())
+        return seen
+
+    def shot(zone: Zone, plan: ZonePlan, at: datetime, name: str) -> None:
+        """One pump cycle, through the same lifecycle the coordinator drives."""
+        nonlocal drawn, watch, unattributed
+        second = timedelta(seconds=1)
+        before = reading(at)
+        confirmed = at + 2 * second
+        commanded_off = confirmed + SHOT_SECONDS * second
+        read_off = commanded_off + second
+        attempt = (
+            gsm.attempt.DeliveryAttempt.requested(
+                attempt_id=name,
+                growspace_id=tent.growspace_id,
+                output=tent.pump,
+                trigger=gsm.attempt.AttemptTrigger.MANUAL,
+                planned_s=SHOT_SECONDS,
+                flow_rate_ml_per_sec=zone.pump_flow_rate_ml_per_sec,
+                requested_at=at,
+                zone_id=zone.id,
+            )
+            .commanded(at + second)
+            .confirmed_on(confirmed, confirmed.astimezone(tent.timezone).date())
+            .closed(off_commanded_at=commanded_off)
+            .read_back_off(read_off)
+        )
+        attempt = replace(
+            attempt,
+            valves=tuple(
+                gsm.attempt.ValveReadback(
+                    output=valve,
+                    on_commanded_at=at,
+                    on_confirmed_at=at + second,
+                    off_commanded_at=read_off,
+                    off_confirmed_at=read_off + second,
+                )
+                for valve in zone.valves
+            ),
+        )
+        watch, flow = watch.window_opened(confirmed, tent.timezone)
+        unattributed = unattributed.added(tent.meter, flow)
+        delivered = zone.pump_flow_rate_ml_per_sec * SHOT_SECONDS / 1000
+        readings = [before]
+        for share, when in ((0.5, SHOT_SECONDS / 2), (0.5, SHOT_SECONDS + 5)):
+            drawn += delivered * plan.delivers * share
+            readings.append(report(confirmed + when * second))
+        window = gsm.window.MeteringWindow.of(
+            on_confirmed_at=confirmed, off_confirmed_at=read_off
+        )
+        watch, flow = watch.window_closed(window.ends_at, tent.timezone)
+        unattributed = unattributed.added(tent.meter, flow)
+        verdict = gsm.window.metered_liters(meta, readings, window)
+        attempts.append(
+            attempt.metered(
+                gsm.attempt.MeterEvidence(
+                    tent.meter, meta.kind, meta.unit, verdict.absence
+                ),
+                verdict.liters,
+            )
+        )
+
+    report(local(first, 0, 5))
+    for days_ago in range(DAYS, 0, -1):
+        day = today - timedelta(days=days_ago)
+        if leak_on(days_ago):
+            for hour in LEAK_HOURS:
+                drawn += LEAK_LITERS
+                report(local(day, hour))
+        for hour in SHOT_HOURS:
+            for zone, plan in zip(tent.zones, ZONES, strict=True):
+                shot(
+                    zone,
+                    plan,
+                    local(day, hour, plan.minute),
+                    f"{ATTEMPT_PREFIX}{today.isoformat()}-{days_ago}-{hour}-{zone.id}",
+                )
+        report(local(day, 23, 55))
+
+    # The coordinator's own midnight loop (`_watch_calibration`), six nights of it.
+    record, _ = gsm.disagreement.TankPumpDisagreement().watching(
+        [tent.tank],
+        first - timedelta(days=1),
+        flow_rate_ml_per_sec=tent.zones[0].pump_flow_rate_ml_per_sec,
+    )
+    for day in record.due_days(today):
+        pump_l, actuated = gsm.disagreement.pump_delivered_l(attempts, day)
+        record, _ = record.judged(
+            gsm.disagreement.compare_day(
+                day,
+                tank_drop_l=gsm.disagreement.tank_consumed_l(
+                    tank.water_history.events, day, tent.timezone
+                ),
+                hand_watering_l=0.0,
+                pump_l=pump_l,
+                actuated=actuated,
+                tank_unknown=False,
+            )
+        )
+    return Evidence(tuple(attempts), record, unattributed)
+
+
+def view(gsm: SimpleNamespace, tent: Tent, held: Evidence, today: date) -> dict:
+    """The view model's `calibration` block, for a record that is not loaded yet."""
+    meters = tent.growspace.environment_config.flow_meters
+    return {
+        "zones": gsm.confidence.calibration_zones_view(tent.growspace, held.attempts),
+        "tank_pump_disagreement": held.disagreement.view(today),
+        "unattributed_flow": held.unattributed.view(meters, today),
+    }
+
+
+def shortfalls(block: dict) -> list[str]:
+    """Say which parts of the story a `calibration` block does not tell."""
+    missing = [
+        f"{plan.name} reads {zone['stage']}, not {plan.stage}"
+        for zone, plan in zip(block["zones"], ZONES, strict=True)
+        if zone["stage"] != plan.stage
+    ]
+    signal = block["tank_pump_disagreement"]
+    # A raised signal outlives the days that raised it; the card shows both.
+    if signal["state"] != "raised" or signal["message"] is None:
+        missing.append("no raised Tank-Pump Disagreement with a day behind it")
+    if not any(
+        day["unattributed_l"] > 0
+        for meter in block["unattributed_flow"]
+        for day in meter["days"]
+    ):
+        missing.append("no Unattributed Flow")
+    return missing
+
+
+# --------------------------------------------------------------------------
+# telling this script's evidence from the instance's own
+# --------------------------------------------------------------------------
+def is_seeded(attempt) -> bool:
+    """Whether this script wrote an attempt."""
+    return attempt.attempt_id.startswith(ATTEMPT_PREFIX)
+
+
+def outlived(held: Evidence) -> bool:
+    """Whether the signal is raised with no day left that raised it.
+
+    Only agreeing days clear it, and an idle tent has none, so a seeded signal
+    outlives the attempts that would name it as seeded. On this tent nothing
+    else leaves one behind.
+    """
+    signal = held.disagreement
+    return signal.raised_on is not None and signal.latest_disagreement() is None
+
+
+def without_seeded(
+    gsm: SimpleNamespace, tent: Tent, held: Evidence, today: date
+) -> Evidence:
+    """Return the record as it would stand had this never run.
+
+    The attempts carry the day they were seeded, and everything else follows
+    from it: the days judged are theirs, and the leak is the declared one, so
+    water the meter really read on such a day is kept. A seeded day's judgement
+    goes with the attempts it was made from. Days the instance judged itself are
+    folded back in, in order, by the same code that judged them.
+    """
+    ours = [attempt for attempt in held.attempts if is_seeded(attempt)]
+    if not ours and not outlived(held):
+        return held
+    seeded_on = {
+        date.fromisoformat(attempt.attempt_id.removeprefix(ATTEMPT_PREFIX)[:10])
+        for attempt in ours
+    }
+    judged = {
+        day - timedelta(days=days_ago)
+        for day in seeded_on
+        for days_ago in range(1, DAYS + 1)
+    }
+    record, _ = gsm.disagreement.TankPumpDisagreement().watching(
+        held.disagreement.tanks,
+        today,
+        flow_rate_ml_per_sec=tent.zones[0].pump_flow_rate_ml_per_sec,
+    )
+    for comparison in held.disagreement.days:
+        if comparison.day not in judged:
+            record, _ = record.judged(comparison)
+    kept = []
+    for entry in held.unattributed.days:
+        leaked = sum(leak_on((day - entry.day).days) for day in seeded_on)
+        if entry.entity_id == tent.meter and entry.day in judged:
+            left = round(entry.liters - leaked, 3)
+            if left <= 0:
+                continue
+            entry = replace(entry, liters=left)
+        kept.append(entry)
+    return Evidence(
+        tuple(attempt for attempt in held.attempts if not is_seeded(attempt)),
+        record,
+        gsm.flow.UnattributedFlow(tuple(kept)),
+    )
+
+
+def merged(gsm: SimpleNamespace, own: Evidence, seeded: Evidence) -> Evidence:
+    """Put seeded evidence beside what the instance gathered itself."""
+    unattributed = own.unattributed
+    for entry in seeded.unattributed.days:
+        unattributed = unattributed.added(entry.entity_id, [(entry.day, entry.liters)])
+    return Evidence(
+        tuple(
+            sorted(
+                (*own.attempts, *seeded.attempts),
+                key=lambda attempt: attempt.requested_at,
+            )
+        ),
+        seeded.disagreement,
+        unattributed,
+    )
+
+
+# --------------------------------------------------------------------------
+# the store — read and written by the class that owns it
+# --------------------------------------------------------------------------
+class DeliveryRecord:
+    """The growspace's delivery file, through the integration's own store."""
+
+    def __init__(self, gsm, config_dir, entry_id, growspace_id, timezone) -> None:
+        """Open nothing yet; a Store needs a Home Assistant to belong to."""
+        from homeassistant.core import HomeAssistant
+        from homeassistant.util import dt as dt_util
+
+        # "Today" is Home Assistant's local day everywhere the store asks.
+        dt_util.set_default_time_zone(timezone)
+        self._gsm = gsm
+        self._hass = HomeAssistant(str(config_dir))
+        self._entry_id = entry_id
+        self._growspace_id = growspace_id
+
+    async def _open(self):
+        deliveries = self._gsm.store.GrowspaceDeliveries(
+            self._growspace_id, hass=self._hass, entry_id=self._entry_id
+        )
+        await deliveries.async_load()
+        if deliveries.unreadable:
+            die("the growspace's delivery record is unreadable; nothing was changed")
+        return deliveries
+
+    async def read(self) -> Evidence:
+        """Return what is on disk now."""
+        held = await self._open()
+        return Evidence(tuple(held.attempts), held.calibration, held.unattributed_flow)
+
+    async def write(self, evidence: Evidence) -> None:
+        """Replace it, at once and atomically."""
+        deliveries = await self._open()
+        deliveries.attempts = list(evidence.attempts)
+        deliveries.calibration = evidence.disagreement
+        deliveries.unattributed_flow = evidence.unattributed
+        # The one public method that writes the record whole, as it stands.
+        await deliveries.async_acknowledge()
+
+
+# --------------------------------------------------------------------------
+# Home Assistant
+# --------------------------------------------------------------------------
+def read_token() -> str:
+    """Read the long-lived token the same way seed-demo does."""
+    token = os.environ.get("HA_ACCESS_TOKEN", "").strip()
+    if not token and TOKEN_FILE.exists():
+        token = TOKEN_FILE.read_text().strip()
+    if not token:
+        die(f"no token in {TOKEN_FILE} — create one with ./scripts/ha dev token")
+    return token
+
+
+class HomeAssistantClient:
+    """The running instance, over the WebSocket API the card itself uses.
+
+    Zones, their rates and their layout revision are in no entity and only
+    reach `.storage` ten seconds late, so the live payload is the one to read.
+    """
+
+    def __init__(self, session, socket) -> None:
+        """Hold an authenticated socket."""
+        self._session = session
+        self._socket = socket
+        self._id = 0
+
+    @classmethod
+    async def connect(cls, session) -> HomeAssistantClient:
+        """Authenticate, or say legibly what is missing."""
+        import aiohttp
+
+        try:
+            socket = await session.ws_connect(
+                f"{HA_URL.rstrip('/')}/api/websocket", max_msg_size=0
+            )
+        except (aiohttp.ClientError, OSError) as error:
+            die(
+                f"Home Assistant is not reachable at {HA_URL}: {error}\n"
+                "       start it with ./scripts/ha dev up"
+            )
+        await socket.receive_json()
+        await socket.send_json({"type": "auth", "access_token": read_token()})
+        if (await socket.receive_json())["type"] != "auth_ok":
+            die(f"Home Assistant rejected the token from {TOKEN_FILE}")
+        return cls(session, socket)
+
+    async def command(self, kind: str, **payload: object):
+        """Send one command and return its result."""
+        self._id += 1
+        await self._socket.send_json({"id": self._id, "type": kind, **payload})
+        while True:
+            answer = await self._socket.receive_json()
+            if answer.get("id") != self._id or answer.get("type") != "result":
+                continue
+            if not answer["success"]:
+                die(f"{kind} failed: {answer['error'].get('message')}")
+            return answer["result"]
+
+    async def call(self, service: str, **data: object) -> None:
+        """Call a growspace_manager service."""
+        await self.command(
+            "call_service", domain=DOMAIN, service=service, service_data=data
+        )
+
+    async def entry_id(self) -> str:
+        """The integration's config entry, which names the store."""
+        entries = await self.command("config_entries/get", domain=DOMAIN)
+        loaded = [entry for entry in entries if entry["state"] == "loaded"]
+        if len(loaded) != 1:
+            die(
+                f"{DOMAIN} has {len(loaded)} loaded entries on this instance;"
+                " run ./scripts/e2e provision"
+            )
+        return loaded[0]["entry_id"]
+
+    async def growspace(self, wanted: str) -> dict:
+        """One growspace's live payload, by id or by name."""
+        payload = await self.command(f"{DOMAIN}/get_data")
+        for growspace in payload.values():
+            identity = (growspace or {}).get("identity") or {}
+            if wanted in (identity.get("growspace_id"), identity.get("name")):
+                return growspace
+        die(
+            f"no growspace {wanted!r}; on a fresh clone the demo growspace is"
+            " declared by ./scripts/e2e provision"
+        )
+
+
+def single(found: list, what: str):
+    """Return the only one there is, or say how the tent gets its equipment."""
+    if len(found) != 1:
+        die(
+            f"the growspace has {len(found)} {what}, and this needs exactly one.\n"
+            "       ./scripts/e2e provision wires the demo's pump, tank and meter;"
+            " on an instance\n"
+            "       older than they are, run ./scripts/ha dev restart first"
+        )
+    return found[0]
+
+
+async def read_tent(ha: HomeAssistantClient, wanted: str) -> Tent:
+    """Read the tent, refusing one that is not wired for this evidence."""
+    payload = await ha.growspace(wanted)
+    if "unattributed_flow" not in payload.get("calibration", {}):
+        die(
+            "this instance serves a backend without Unattributed Flow;\n"
+            "       ./scripts/sync-main backend --restart brings it up to date"
+        )
+    environment = payload["environment"]
+    irrigation = payload["irrigation"]
+    pump = irrigation["irrigation_config"].get("irrigation_pump_entity")
+    meter = single(
+        [
+            row["entity_id"]
+            for row in environment.get("flow_meters", [])
+            if row["placement"] == "supply"
+        ],
+        "supply flow meters",
+    )
+    tank = single(
+        [row for row in environment["irrigation_tanks"] if row.get("volume_liters")],
+        "tanks with a volume",
+    )
+    states = {state["entity_id"]: state for state in await ha.command("get_states")}
+    return Tent(
+        growspace_id=payload["identity"]["growspace_id"],
+        pump=single([pump] if pump else [], "irrigation pumps"),
+        meter=meter,
+        meter_attributes=states.get(meter, {}).get("attributes", {}),
+        tank=tank["sensor_entity"],
+        tank_liters=float(tank["volume_liters"]),
+        zones=tuple(
+            Zone(
+                zone["id"],
+                zone["name"],
+                tuple(zone["valves"]),
+                float(zone["irrigation_config"]["pump_flow_rate_ml_per_sec"]),
+            )
+            for zone in irrigation["zones"]
+        ),
+        timezone=ZoneInfo((await ha.command("get_config"))["time_zone"]),
+    )
+
+
+async def ensure_zones(ha: HomeAssistantClient, wanted: str) -> bool:
+    """Split the tent into the declared zones, and say whether anything moved.
+
+    A layout somebody else made is refused rather than rearranged. The rates are
+    set back every time, because applying the proposal in front of an audience
+    is exactly what the demo is for, and it writes one of them.
+    """
+    payload = await ha.growspace(wanted)
+    growspace_id = payload["identity"]["growspace_id"]
+    zones = payload["irrigation"]["zones"]
+    valves = declared_valves()
+    changed = False
+    if len(zones) == 1:
+        rows, cols = payload["grid"]["rows"], payload["grid"]["plants_per_row"]
+        if rows < 2:
+            die("the tent has a single row, which cannot be split into two zones")
+        await ha.call(
+            "add_irrigation_zone",
+            growspace_id=growspace_id,
+            expected_layout_revision=payload["layout_revision"],
+            name=ZONES[1].name,
+            cells=[
+                [row, col]
+                for row in range(rows // 2 + 1, rows + 1)
+                for col in range(1, cols + 1)
+            ],
+            valves=valves[1:],
+            default_valves=valves[:1],
+        )
+        payload = await ha.growspace(wanted)
+        await ha.call(
+            "update_irrigation_zone",
+            growspace_id=growspace_id,
+            expected_layout_revision=payload["layout_revision"],
+            zone_id=payload["irrigation"]["zones"][0]["id"],
+            name=ZONES[0].name,
+        )
+        payload = await ha.growspace(wanted)
+        zones = payload["irrigation"]["zones"]
+        changed = True
+    if [zone["valves"] for zone in zones] != [[valve] for valve in valves]:
+        die(
+            "the tent's irrigation zones are not the demo's two, so they are left"
+            " alone;\n       remove the extra zones in the card and rerun"
+        )
+    for zone in zones:
+        if (
+            zone["irrigation_config"]["pump_flow_rate_ml_per_sec"]
+            != FLOW_RATE_ML_PER_SEC
+        ):
+            await ha.call(
+                "set_irrigation_settings",
+                growspace_id=growspace_id,
+                zone_id=zone["id"],
+                pump_flow_rate_ml_per_sec=FLOW_RATE_ML_PER_SEC,
+            )
+            changed = True
+    return changed
+
+
+async def settled(record: DeliveryRecord, tent: Tent, today: date) -> Evidence:
+    """Wait for Home Assistant's own save of this layout, and return it.
+
+    Once the file names the tank, the rate and the meter it is following, the
+    record in memory is the one on disk and nothing is pending to be saved over
+    what is written next.
+    """
+    deadline = time.monotonic() + SETTLE_SECONDS
+    said = False
+    while True:
+        held = await record.read()
+        if (
+            held.disagreement.tanks == (tent.tank,)
+            and held.disagreement.flow_rate_ml_per_sec
+            == tent.zones[0].pump_flow_rate_ml_per_sec
+            and any(
+                entry.entity_id == tent.meter and entry.day == today
+                for entry in held.unattributed.days
+            )
+        ):
+            return held
+        if time.monotonic() > deadline:
+            die(
+                "Home Assistant has not saved this layout's calibration record in"
+                f" {SETTLE_SECONDS} s;\n       check ha-dev/home-assistant.log"
+            )
+        if not said:
+            print("  waiting for Home Assistant to save the tent's own record ...")
+            sys.stdout.flush()
+            said = True
+        await asyncio.sleep(5)
+
+
+# --------------------------------------------------------------------------
+# entry point
+# --------------------------------------------------------------------------
+def describe(block: dict) -> None:
+    """Print a `calibration` block the way the card reads it."""
+    for zone, plan in zip(block["zones"], ZONES, strict=False):
+        ratio = zone["median_ratio"]
+        print(
+            f"    {plan.name:<12} {zone['stage']:<10} {zone['evidence_count']:>2} shots"
+            + (f", median ratio {ratio:.2f}" if ratio is not None else "")
+        )
+    signal = block["tank_pump_disagreement"]
+    print(
+        f"    Tank-Pump    {signal['state']:<10} {len(signal['days']):>2} judged days"
+    )
+    for meter in block["unattributed_flow"]:
+        liters = sum(day["unattributed_l"] for day in meter["days"])
+        print(f"    Unattributed {liters:.1f} L on {meter['entity_id']}")
+
+
+def say_restart() -> None:
+    """The one thing left to do, which nothing here can do for the caller."""
+    print()
+    print("  Home Assistant still holds its own record. Load this one with:")
+    print("    ./scripts/ha dev restart")
+
+
+async def run(args: argparse.Namespace) -> int:
+    """Seed, clear or report."""
+    import aiohttp
+
+    gsm = load_backend()
+    async with aiohttp.ClientSession() as session:
+        ha = await HomeAssistantClient.connect(session)
+        seeding = not (args.clear or args.report)
+        if seeding and await ensure_zones(ha, args.growspace):
+            print("  zones:     " + ", ".join(plan.name for plan in ZONES))
+        tent = await read_tent(ha, args.growspace)
+        today = datetime.now(tent.timezone).date()
+        record = DeliveryRecord(
+            gsm, HA_DEV, await ha.entry_id(), tent.growspace_id, tent.timezone
+        )
+        held = await record.read()
+        ours = sum(is_seeded(attempt) for attempt in held.attempts)
+
+        if args.report:
+            print(f"  {ours} seeded of {len(held.attempts)} Delivery Attempts")
+            describe(view(gsm, tent, held, today))
+            return 0
+
+        if args.clear:
+            if not ours and not outlived(held):
+                print("  no seeded Calibration evidence to remove")
+                return 0
+            await record.write(without_seeded(gsm, tent, held, today))
+            print(f"  removed {ours} seeded Delivery Attempts and what they proved;")
+            print("  the tent's zones and equipment are untouched")
+            say_restart()
+            return 0
+
+        if ours and not shortfalls(view(gsm, tent, held, today)):
+            print(f"  already seeded: {ours} Delivery Attempts, nothing changed")
+            describe(view(gsm, tent, held, today))
+            live = (await ha.growspace(args.growspace))["calibration"]
+            if shortfalls(live):
+                say_restart()
+            return 0
+
+        own = without_seeded(gsm, tent, await settled(record, tent, today), today)
+        seeded = merged(gsm, own, build(gsm, tent, today))
+        block = view(gsm, tent, seeded, today)
+        if missing := shortfalls(block):
+            die(
+                "the backend does not read the demo's story out of these days, so"
+                " nothing was written:\n       "
+                + "\n       ".join(missing)
+                + f"\n       ({len(own.attempts)} attempts here are the instance's own)"
+            )
+        await record.write(seeded)
+        print(
+            f"  {'replaced faded evidence with' if ours else 'seeded'}"
+            f" {len(seeded.attempts) - len(own.attempts)} metered shots over {DAYS} days"
+        )
+        describe(block)
+        say_restart()
+    return 0
+
+
+def parse_args(argv):
+    """Parse the command line."""
+    parser = argparse.ArgumentParser(
+        description="Seed the Demo Tent's Calibration evidence.",
+    )
+    parser.add_argument(
+        "--growspace",
+        default=DEFAULT_GROWSPACE,
+        help="the demo growspace's id or name (default: %(default)s)",
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--clear", action="store_true", help="remove the seeded evidence, and exit"
+    )
+    mode.add_argument(
+        "--report", action="store_true", help="say what the store holds, and exit"
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv) -> int:
+    """Run under the backend's interpreter."""
+    args = parse_args(argv)
+    use_backend_interpreter()
+    print(f"  backend:   {BACKEND}")
+    return asyncio.run(run(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
