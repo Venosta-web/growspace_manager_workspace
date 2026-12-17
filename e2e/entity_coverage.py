@@ -276,6 +276,23 @@ CLIMATE_AND_LIGHTING_SERVICE_DEFAULTS: dict[str, dict[str, Any]] = {
     },
 }
 
+# The demo tent is the one growspace with two irrigation zones, once
+# `scripts/seed-calibration` has split it. From then on GSM refuses a write to
+# anything a zone owns — its probes, its steering — that does not name the zone,
+# so these do, and a setup rerun still lands. `default` is the implicit zone's
+# fixed ID, which a growspace with a single zone answers to as well.
+DEMO_SERVICE_DEFAULTS: dict[str, dict[str, Any]] = {
+    **CLIMATE_AND_LIGHTING_SERVICE_DEFAULTS,
+    "configure_environment": {
+        **CLIMATE_AND_LIGHTING_SERVICE_DEFAULTS["configure_environment"],
+        "zone_id": "default",
+    },
+    "set_irrigation_strategy": {
+        **CLIMATE_AND_LIGHTING_SERVICE_DEFAULTS["set_irrigation_strategy"],
+        "zone_id": "default",
+    },
+}
+
 PROFILES: tuple[CapabilityProfile, ...] = (
     CapabilityProfile(
         "stage",
@@ -399,7 +416,7 @@ PROFILES: tuple[CapabilityProfile, ...] = (
                 # Far enough into flower that the stage reads as established
                 # rather than as something a demo just started.
                 40,
-                service_defaults=CLIMATE_AND_LIGHTING_SERVICE_DEFAULTS,
+                service_defaults=DEMO_SERVICE_DEFAULTS,
             ),
         ),
         169,
@@ -480,6 +497,11 @@ MANUAL_GATE_ROLE = "simulation.manual_telemetry"
 SIMULATED_NUMBER = "simulated_number"
 SIMULATED_SWITCH = "simulated_switch"
 EQUIPMENT_LEVEL_INPUT = "equipment_level_input"
+# A cumulative water meter shows its backing input and nothing else. It has no
+# waveform to fall back to, unlike a mirrored sensor: whatever a meter reads
+# outside a shot is Unattributed Flow (GSM ADR-0064), so one that moved on its
+# own would report a leak nobody seeded.
+INPUT_METER = "input_meter"
 EQUIPMENT_GATE_ROLE = "simulation.manual_equipment"
 
 # The Fan Entity Mode range: the backend's ``NumberDriver`` maps a controller's
@@ -682,6 +704,10 @@ def _planned(
         setup=setup,
     )
 
+
+# What the demo tent's supply meter says it is. Shared by the sensor and the
+# input behind it, so the two cannot disagree about a unit.
+WATER_METER = Simulation("water_meter", "L", "water", "total_increasing", 0, 12, 86400)
 
 ROLES: tuple[CoverageRole, ...] = (
     _telemetry_role(
@@ -1023,6 +1049,17 @@ ROLES: tuple[CoverageRole, ...] = (
                 generator="input_number",
                 setup=_setup("irrigation_tanks", "tank_list", volume_liters=50),
             ),
+            # Written rather than free-running, so the demo's tank never shows
+            # a drop that no seeded day accounts for.
+            Assignment(
+                "demo",
+                "input_number.e2e_{slug}_irrigation_tank",
+                "input_number",
+                Behavior.CONTROLLABLE,
+                Status.COVERED,
+                generator="input_number",
+                setup=_setup("irrigation_tanks", "tank_list", volume_liters=100),
+            ),
         ),
         control_minimum=0,
         control_maximum=100,
@@ -1061,6 +1098,78 @@ ROLES: tuple[CoverageRole, ...] = (
         # light-state sensor; a second, numeric light source would give either
         # of them two answers.
         exclude_profiles=("lighting", "demo"),
+    ),
+    CoverageRole(
+        "irrigation.water_meter",
+        "irrigation",
+        "Cumulative water meter on the supply",
+        EXACTLY_ONE,
+        (
+            Assignment(
+                "demo",
+                "sensor.e2e_{slug}_water_meter",
+                "sensor",
+                Behavior.READ_ONLY,
+                Status.COVERED,
+                generator=INPUT_METER,
+                setup=_setup("flow_meters", "flow_meter"),
+            ),
+        ),
+        WATER_METER,
+    ),
+    CoverageRole(
+        "simulation.water_meter_input",
+        "internal",
+        "Writable total behind the cumulative water meter",
+        EXACTLY_ONE,
+        (
+            Assignment(
+                "demo",
+                mirror_backing_entity_id("sensor.e2e_{slug}_water_meter"),
+                "input_number",
+                Behavior.CONTROLLABLE,
+                Status.COVERED,
+                generator="input_number",
+            ),
+        ),
+        WATER_METER,
+    ),
+    CoverageRole(
+        "irrigation.zone_valve",
+        "irrigation",
+        "Valve opened to water one irrigation zone",
+        ONE_OR_MORE,
+        (
+            # No setup reference: a zone is layout, created by a revision-guarded
+            # service no profile payload can carry. `scripts/seed-calibration`
+            # splits the tent and gives each zone one of these.
+            Assignment(
+                "demo",
+                "switch.sim_e2e_{slug}_zone_valve{ordinal_suffix}",
+                "switch",
+                Behavior.CONTROLLABLE,
+                Status.COVERED,
+                count=2,
+                generator="template_switch",
+            ),
+        ),
+    ),
+    CoverageRole(
+        "simulation.zone_valve_state",
+        "internal",
+        "Persistent backing state for a zone valve",
+        ONE_OR_MORE,
+        (
+            Assignment(
+                "demo",
+                "input_boolean.sim_e2e_{slug}_zone_valve{ordinal_suffix}",
+                "input_boolean",
+                Behavior.CONTROLLABLE,
+                Status.COVERED,
+                count=2,
+                generator="input_boolean",
+            ),
+        ),
     ),
     CoverageRole(
         "irrigation.irrigation_pump",
@@ -1103,6 +1212,17 @@ ROLES: tuple[CoverageRole, ...] = (
             ),
             Assignment(
                 "irrigation_tanks",
+                "switch.sim_e2e_{slug}_irrigation_pump",
+                "switch",
+                Behavior.CONTROLLABLE,
+                Status.COVERED,
+                generator="template_switch",
+                setup=SetupReference(
+                    "set_irrigation_settings", "irrigation_pump_entity"
+                ),
+            ),
+            Assignment(
+                "demo",
                 "switch.sim_e2e_{slug}_irrigation_pump",
                 "switch",
                 Behavior.CONTROLLABLE,
@@ -1229,6 +1349,14 @@ ROLES: tuple[CoverageRole, ...] = (
             ),
             Assignment(
                 "irrigation_tanks",
+                "input_boolean.sim_e2e_{slug}_irrigation_pump",
+                "input_boolean",
+                Behavior.CONTROLLABLE,
+                Status.COVERED,
+                generator="input_boolean",
+            ),
+            Assignment(
+                "demo",
                 "input_boolean.sim_e2e_{slug}_irrigation_pump",
                 "input_boolean",
                 Behavior.CONTROLLABLE,
@@ -2401,7 +2529,11 @@ def _manifest_entity(record: EntityRecord) -> dict[str, Any]:
         "behavior": record.behavior.value,
     }
     simulation = record.role.simulation
-    if simulation is not None and record.generator in {MIRROR_SENSOR, "waveform"}:
+    if simulation is not None and record.generator in {
+        MIRROR_SENSOR,
+        INPUT_METER,
+        "waveform",
+    }:
         # A unitless index declares no unit at all rather than an empty one:
         # null is how both the package and the preflight say "not required".
         entity["unit_of_measurement"] = simulation.unit or None
@@ -2727,6 +2859,22 @@ def render_ha_package(records: Sequence[EntityRecord] | None = None) -> str:
 
     lines += _mirror_template_lines(active, by_slug)
 
+    meters = [record for record in active if record.generator == INPUT_METER]
+    if meters:
+        lines += [
+            "  # ---------------------------------------------------------------",
+            "  # cumulative water meters (they read what was last written)",
+            "  # ---------------------------------------------------------------",
+            "  - sensor:",
+        ]
+    for record in meters:
+        lines += _template_sensor_lines(record, _telemetry_label(record))
+        backing = mirror_backing_entity_id(record.entity_id)
+        lines += [
+            "          {{ states('%s') }}" % backing,
+            "        availability: \"{{ has_value('%s') }}\"" % backing,
+        ]
+
     weather_entities = [
         record for record in active if record.generator == TEMPLATE_WEATHER
     ]
@@ -2786,7 +2934,7 @@ def render_ha_package(records: Sequence[EntityRecord] | None = None) -> str:
                 "        turn_off: []",
             ]
             continue
-        if record.role_id.startswith("irrigation."):
+        if record.role_id in {"irrigation.irrigation_pump", "irrigation.drain_pump"}:
             kind = unique_id.rsplit("_", 2)[-2] + "_pump"
             name = f"sim e2e {record.slug} {kind}"
         else:
@@ -3216,6 +3364,7 @@ def extract_generated_entity_ids(package_text: str) -> list[str]:
             if stripped == "sensor:":
                 template_domain = "sensor"
             elif stripped in {
+                "- sensor:",
                 "- switch:",
                 "- binary_sensor:",
                 "- light:",

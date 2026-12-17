@@ -102,9 +102,9 @@ class EntityCoverageContractTest(unittest.TestCase):
         self.assertEqual(
             counts,
             {
-                "sensor": 213,
-                "input_number": 97,
-                "input_boolean": 117,
+                "sensor": 214,
+                "input_number": 99,
+                "input_boolean": 120,
                 "binary_sensor": 2,
                 "light": 1,
                 "fan": 2,
@@ -113,7 +113,7 @@ class EntityCoverageContractTest(unittest.TestCase):
                 "select": 5,
                 "number": 62,
                 "time": 2,
-                "switch": 43,
+                "switch": 46,
                 "weather": 1,
             },
         )
@@ -163,7 +163,8 @@ class EntityCoverageContractTest(unittest.TestCase):
     def test_flow_meters_are_classifiable_supply_sensors(self) -> None:
         # GSM retired irrigation_flow_sensors and classifies each placed meter
         # from its HA metadata on configure_environment: a rate meter must be a
-        # sensor with device class volume_flow_rate, one per placement.
+        # sensor with device class volume_flow_rate and a cumulative one a water
+        # total that only increases, one per placement.
         manifest = build_card_manifest()
         entities = {entity["entity_id"]: entity for entity in manifest["entities"]}
         meters_seen = 0
@@ -179,8 +180,17 @@ class EntityCoverageContractTest(unittest.TestCase):
                 self.assertEqual(meter["placement"], "supply")
                 self.assertTrue(meter["entity_id"].startswith("sensor."))
                 entity = entities[meter["entity_id"]]
-                self.assertEqual(entity["device_class"], "volume_flow_rate")
-                self.assertEqual(entity["unit_of_measurement"], "L/min")
+                self.assertIn(
+                    (
+                        entity["device_class"],
+                        entity["state_class"],
+                        entity["unit_of_measurement"],
+                    ),
+                    {
+                        ("volume_flow_rate", "measurement", "L/min"),
+                        ("water", "total_increasing", "L"),
+                    },
+                )
         self.assertGreater(meters_seen, 0)
 
     def test_irrigation_profiles_expose_distinct_truthful_hardware(self) -> None:
@@ -618,6 +628,69 @@ class EntityCoverageContractTest(unittest.TestCase):
         for entity_id in configured:
             with self.subTest(entity_id=entity_id):
                 self.assertIn("_demo_", entity_id)
+
+    def test_demo_profile_owns_the_plumbing_its_calibration_evidence_needs(
+        self,
+    ) -> None:
+        manifest = build_card_manifest()
+        services = next(
+            profile for profile in manifest["profiles"] if profile["profile"] == "demo"
+        )["services"]
+        entities = {entity["entity_id"]: entity for entity in manifest["entities"]}
+
+        self.assertEqual(
+            services["set_irrigation_settings"],
+            {"irrigation_pump_entity": "switch.sim_e2e_demo_irrigation_pump"},
+        )
+        environment = services["configure_environment"]
+        self.assertEqual(
+            environment["flow_meters"],
+            [{"entity_id": "sensor.e2e_demo_water_meter", "placement": "supply"}],
+        )
+        self.assertEqual(
+            environment["irrigation_tanks"],
+            [
+                {
+                    "name": "Tank 1",
+                    "sensor_entity": "input_number.e2e_demo_irrigation_tank",
+                    "volume_liters": 100,
+                    "stale_after_minutes": 0,
+                }
+            ],
+        )
+        # A zone is layout, which no setup service carries: the valves exist
+        # here and `scripts/seed-calibration` gives each one a zone.
+        self.assertEqual(
+            [
+                entity_id
+                for entity_id, entity in entities.items()
+                if entity["role"] == "irrigation.zone_valve"
+            ],
+            ["switch.sim_e2e_demo_zone_valve_1", "switch.sim_e2e_demo_zone_valve_2"],
+        )
+        # Once it has, GSM refuses a zone-owned write that names no zone, so a
+        # setup rerun has to say which one it means.
+        self.assertEqual(environment["zone_id"], "default")
+        self.assertEqual(services["set_irrigation_strategy"]["zone_id"], "default")
+
+    def test_demo_water_meter_moves_only_when_written(self) -> None:
+        # Whatever a meter reads outside a shot is Unattributed Flow. One that
+        # free-ran on a waveform would report a leak nobody seeded, every day.
+        meter = next(
+            entity
+            for entity in build_card_manifest()["entities"]
+            if entity["entity_id"] == "sensor.e2e_demo_water_meter"
+        )
+        self.assertEqual(
+            (meter["device_class"], meter["state_class"], meter["unit_of_measurement"]),
+            ("water", "total_increasing", "L"),
+        )
+        backing = "input_number.sim_e2e_demo_water_meter"
+        package = render_ha_package()
+        block = package.split("unique_id: e2e_demo_water_meter", 1)[1].split("- ", 1)[0]
+        self.assertIn(f"states('{backing}')", block)
+        self.assertNotIn("as_timestamp", block)
+        self.assertIn(backing, extract_generated_entity_ids(package))
 
     def test_lighting_profile_wires_tracking_controller_and_plain_actuators(
         self,

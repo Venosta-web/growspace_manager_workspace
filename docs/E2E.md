@@ -179,6 +179,7 @@ the same generator command. A second generation must produce no diff.
 | `irrigation.tank_level` | irrigation | `stage` (veg, clone, mother, flower, dry, cure) | `sensor.e2e_{slug}_irrigation_tank` | `sensor` | one or more (1) | read-only | covered |
 | `irrigation.tank_level` | irrigation | `vwc` (vwc_veg, vwc_flower) | `input_number.e2e_{slug}_irrigation_tank` | `input_number` | one or more (1) | controllable | covered |
 | `irrigation.tank_level` | irrigation | `irrigation_tanks` (irrigation_tanks) | `input_number.e2e_{slug}_irrigation_tank{ordinal_suffix}` | `input_number` | one or more (2) | controllable | covered |
+| `irrigation.tank_level` | irrigation | `demo` (demo) | `input_number.e2e_{slug}_irrigation_tank` | `input_number` | one or more (1) | controllable | covered |
 | `environment.light` | lighting | `stage` (veg, clone, mother, flower, dry, cure) | `sensor.e2e_{slug}_light` | `sensor` | one or more (1) | read-only | covered |
 | `environment.light` | lighting | `vwc` (vwc_veg, vwc_flower) | `sensor.e2e_{slug}_light` | `sensor` | one or more (1) | read-only | covered |
 | `environment.light` | lighting | `irrigation_monitored` (irrigation_monitored) | `sensor.e2e_{slug}_light` | `sensor` | one or more (1) | read-only | covered |
@@ -187,10 +188,15 @@ the same generator command. A second generation must produce no diff.
 | `environment.light` | lighting | `ac_infinity` (ac_infinity) | `sensor.e2e_{slug}_light` | `sensor` | one or more (1) | read-only | covered |
 | `environment.light` | lighting | `vision` (vision) | `sensor.e2e_{slug}_light` | `sensor` | one or more (1) | read-only | covered |
 | `environment.light` | lighting | `telemetry_multi` (telemetry_multi) | `sensor.e2e_{slug}_light{ordinal_suffix}` | `sensor` | one or more (2) | read-only | covered |
+| `irrigation.water_meter` | irrigation | `demo` (demo) | `sensor.e2e_{slug}_water_meter` | `sensor` | exactly one (1) | read-only | covered |
+| `simulation.water_meter_input` | internal | `demo` (demo) | `input_number.sim_e2e_{slug}_water_meter` | `input_number` | exactly one (1) | controllable | covered |
+| `irrigation.zone_valve` | irrigation | `demo` (demo) | `switch.sim_e2e_{slug}_zone_valve{ordinal_suffix}` | `switch` | one or more (2) | controllable | covered |
+| `simulation.zone_valve_state` | internal | `demo` (demo) | `input_boolean.sim_e2e_{slug}_zone_valve{ordinal_suffix}` | `input_boolean` | one or more (2) | controllable | covered |
 | `irrigation.irrigation_pump` | irrigation | `stage` (veg, clone, mother, flower, dry, cure) | `switch.sim_e2e_{slug}_irrigation_pump` | `switch` | exactly one (1) | controllable | covered |
 | `irrigation.irrigation_pump` | irrigation | `vwc` (vwc_veg, vwc_flower) | `switch.sim_e2e_{slug}_irrigation_pump` | `switch` | exactly one (1) | controllable | covered |
 | `irrigation.irrigation_pump` | irrigation | `irrigation_monitored` (irrigation_monitored) | `switch.sim_e2e_{slug}_irrigation_pump` | `switch` | exactly one (1) | controllable | covered |
 | `irrigation.irrigation_pump` | irrigation | `irrigation_tanks` (irrigation_tanks) | `switch.sim_e2e_{slug}_irrigation_pump` | `switch` | exactly one (1) | controllable | covered |
+| `irrigation.irrigation_pump` | irrigation | `demo` (demo) | `switch.sim_e2e_{slug}_irrigation_pump` | `switch` | exactly one (1) | controllable | covered |
 | `irrigation.drain_pump` | irrigation | `stage` (veg, clone, mother, flower, dry, cure) | `switch.sim_e2e_{slug}_drain_pump` | `switch` | exactly one (1) | controllable | covered |
 | `irrigation.drain_pump` | irrigation | `vwc` (vwc_veg, vwc_flower) | `switch.sim_e2e_{slug}_drain_pump` | `switch` | exactly one (1) | controllable | covered |
 | `irrigation.drain_pump` | irrigation | `irrigation_monitored` (irrigation_monitored) | `switch.sim_e2e_{slug}_drain_pump` | `switch` | exactly one (1) | controllable | covered |
@@ -201,6 +207,7 @@ the same generator command. A second generation must produce no diff.
 | `simulation.irrigation_pump_state` | internal | `vwc` (vwc_veg, vwc_flower) | `input_boolean.sim_e2e_{slug}_irrigation_pump` | `input_boolean` | exactly one (1) | controllable | covered |
 | `simulation.irrigation_pump_state` | internal | `irrigation_monitored` (irrigation_monitored) | `input_boolean.sim_e2e_{slug}_irrigation_pump` | `input_boolean` | exactly one (1) | controllable | covered |
 | `simulation.irrigation_pump_state` | internal | `irrigation_tanks` (irrigation_tanks) | `input_boolean.sim_e2e_{slug}_irrigation_pump` | `input_boolean` | exactly one (1) | controllable | covered |
+| `simulation.irrigation_pump_state` | internal | `demo` (demo) | `input_boolean.sim_e2e_{slug}_irrigation_pump` | `input_boolean` | exactly one (1) | controllable | covered |
 | `simulation.drain_pump_state` | internal | `stage` (veg, clone, mother, flower, dry, cure) | `input_boolean.sim_e2e_{slug}_drain_pump` | `input_boolean` | exactly one (1) | controllable | covered |
 | `simulation.drain_pump_state` | internal | `vwc` (vwc_veg, vwc_flower) | `input_boolean.sim_e2e_{slug}_drain_pump` | `input_boolean` | exactly one (1) | controllable | covered |
 | `simulation.drain_pump_state` | internal | `irrigation_monitored` (irrigation_monitored) | `input_boolean.sim_e2e_{slug}_drain_pump` | `input_boolean` | exactly one (1) | controllable | covered |

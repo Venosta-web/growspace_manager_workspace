@@ -52,9 +52,9 @@ the runtime from a worktree, and the seeding scripts read the main checkout's
 ./scripts/ha dev up
 ./scripts/ha dev token          # prompts for a long-lived token, saves .ha-token
 ./scripts/e2e provision         # declares every profile, Demo Tent included
-./scripts/seed-demo             # plants, Vision history, tissue-culture bench
+./scripts/seed-demo             # plants, Vision history, calibration, TC bench
 ./scripts/demo-dashboard        # the panel dashboard captures are taken from
-./scripts/ha dev restart        # the bench needs this; seed-demo says so last
+./scripts/ha dev restart        # calibration and the bench need this
 ```
 
 On a clone that has never been started, Home Assistant onboards first: open
@@ -66,7 +66,7 @@ adapters, builds the card, recreates the container and configures sixteen
 growspaces. On an instance that is already provisioned, `./scripts/seed-demo`
 and `./scripts/demo-dashboard` are the only two you need.
 
-Four things worth knowing before the first run:
+Five things worth knowing before the first run:
 
 - **Vision has to be up before `seed-demo`.** The seeded evidence is scored by
   the real model, so the App is not optional; `--no-vision` skips that half.
@@ -79,6 +79,8 @@ Four things worth knowing before the first run:
   afterwards. `seed-tc-world` prints which of the two applies to the run you
   just did, and `seed-demo` runs it last so that notice is the last thing you
   see.
+- **So is the Calibration evidence**, and it fades four to five days after
+  seeding: rerun `seed-demo`, then restart, before a later capture.
 - **`seed-demo` is idempotent.** A position already occupied is reported and
   left alone, so a rerun before a re-capture is safe. `--clear` removes what it
   seeded and leaves the growspace.

@@ -54,8 +54,9 @@ the host path instead.
 ./scripts/ha test up       # http://localhost:8124 — virgin config, HACS test
 ./scripts/vision build     # build the locked native amd64 Vision App image
 ./scripts/vision smoke     # analyze both deterministic camera fixtures
-./scripts/seed-demo             # the demo's own content, all three halves of it
+./scripts/seed-demo             # the demo's own content, every part of it
 ./scripts/seed-vision-history   # fake Vision Checkup history for the demo
+./scripts/seed-calibration      # six metered days of Calibration evidence for the demo
 ./scripts/seed-tc-world         # a worked tissue-culture bench for the demo
 ./scripts/demo-dashboard        # the panel dashboard README captures come from
 ./scripts/label-evidence-print  # the label printer evidence run, see docs/label-evidence.md
@@ -315,9 +316,63 @@ declaration, and it goes back out through `remove_plant`. Unlike seeding, that
 degrades rather than refusing — the bench is already out of the store by then —
 and an instance that is down leaves the plant behind with its ID printed.
 
+### The Calibration evidence, which takes days to earn
+
+A freshly provisioned tent reads "Unverified, 0 samples" in every zone, and
+keeps doing so for days: Calibration Confidence needs five metered shots and a
+Tank–Pump Disagreement two judged days. `./scripts/seed-calibration` gives Demo
+Tent the six days it would have needed:
+
+```bash
+./scripts/seed-calibration            # split the tent, seed the six days
+./scripts/seed-calibration --report   # what the store holds, change nothing
+./scripts/seed-calibration --clear    # remove the seeded evidence
+```
+
+The tent becomes two irrigation zones. **Front rows** delivers what it is
+configured to and reads Verified. **Back rows** delivers 40% more and reads
+Disputed, with its Calibration Proposal in Home Assistant's Repairs. The supply
+also leaked for the last three nights, which is the Unattributed Flow on the
+meter and what raises the Tank–Pump Disagreement.
+
+**Only the readings are invented.** What the meter, tank and pump reported, and
+when, is declared in the script; the stages, day verdicts and raised signal are
+what the backend's own modules return for them, imported out of the checkout. If
+those stop telling this story the script refuses to write and names what is
+missing, rather than adjusting a verdict. The zones, valves and flow rates go in
+through services on the running instance. The evidence is written to the delivery
+store with the backend's own store class, because no service accepts a backdated
+shot — the same reason `seed-tc-world` writes its store directly.
+
+What follows from that:
+
+- **Restart Home Assistant afterwards**; it holds this record in memory. The
+  script waits for Home Assistant's own save of the new layout first, up to four
+  minutes on a tent it has just split, so that save cannot land on top.
+- **The evidence ages.** Attempts are kept seven days, so a zone's stage fades
+  four to five days after seeding. A rerun leaves evidence that still holds
+  exactly as it is and replaces evidence that has faded.
+- **It needs the backend it writes for**: `GROWSPACE_BACKEND`, or the main
+  checkout, with its `.venv`. That must be the checkout :8123 serves, since it
+  decides the shape of what is written.
+- **`--clear` removes evidence, not plumbing.** Seeded attempts carry their own
+  ID prefix; they and what they proved go, anything the instance metered itself
+  stays, and so do the two zones. A zone layout that is neither one zone nor the
+  demo's two is refused rather than rearranged.
+
+The pump, the 100 L tank and the cumulative supply meter it needs are part of
+the `demo` profile in `e2e/entity_coverage.py`, so an instance provisioned
+before they were declared needs `./scripts/ha dev restart` and
+`./scripts/e2e provision` first; the script says so.
+That pump also makes Demo Tent the eleventh irrigated growspace on a fully
+provisioned instance, one past the integration's tested envelope of ten, so
+Repairs carries an informational "outside the tested scale envelope" notice
+beside the proposal. It is accurate, and it blocks nothing.
+
 ### One command for the whole demo
 
-Vision evidence is one part of it and the bench another. The third is that a
+Vision evidence is one part of it, the Calibration evidence and the bench two
+more. The last is that a
 fresh clone's Demo Tent is an **empty tent**: the `demo` capability profile owns
 the growspace's entities and wiring, and the card fixture that applies it drops
 one anchor plant into a 2x2 grid — right for a test fixture, wrong for a demo.
@@ -325,12 +380,13 @@ one anchor plant into a 2x2 grid — right for a test fixture, wrong for a demo.
 `./scripts/seed-demo` owns the content:
 
 ```bash
-./scripts/seed-demo                     # plants, the Vision history, the bench
+./scripts/seed-demo                     # plants, Vision, calibration, the bench
 ./scripts/seed-demo --growspace "E2E Vision"
 ./scripts/seed-demo --no-vision         # skip the Vision history
+./scripts/seed-demo --no-calibration    # skip the Calibration evidence
 ./scripts/seed-demo --no-tc             # skip the tissue-culture bench
 ./scripts/seed-demo --list              # what can be targeted
-./scripts/seed-demo --clear             # remove what it seeded, all three parts
+./scripts/seed-demo --clear             # remove what it seeded, every part
 ```
 
 It grows the tent to 4x5, puts the twelve strains it draws on into the strain
@@ -338,14 +394,15 @@ library, evicts the fixture's anchor plant, and places seventeen plants in
 cohorts a fortnight or so apart — late, mid and early flower, one plant four
 days past the flip, and the veg pair behind it — leaving three positions empty
 so there is somewhere to demonstrate adding one. Then it **calls
-`seed-vision-history` and `seed-tc-world`** rather than reimplementing either,
-so none of the three can drift and one command leaves a fresh clone demo-ready.
-The bench goes last, because its Home Assistant restart requirement is the only
-thing in the run that is not already live. One plant lands outside the tent as
+`seed-vision-history`, `seed-calibration` and `seed-tc-world`** rather than
+reimplementing any, so none of them can drift and one command leaves a fresh
+clone demo-ready. The Calibration evidence is Demo Tent's alone and is skipped
+for any other `--growspace`. It and the bench go last, because they are what
+needs the Home Assistant restart. One plant lands outside the tent as
 part of that: the bench's linked Graduation puts its graduate in the canonical
 `clone` growspace, which is where a vessel out of vitro belongs.
 
-Two things keep it honest. Everything goes in through `add_strain`, `add_plant`
+Two things keep the roster honest. Everything goes in through `add_strain`, `add_plant`
 and `update_growspace` on the **running instance**, so the entities, the timeline
 and the stage arithmetic are the shipped implementation's rather than rows
 written behind Home Assistant's back — which is also why plants are read back
